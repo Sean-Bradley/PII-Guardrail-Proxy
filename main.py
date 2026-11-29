@@ -1055,6 +1055,9 @@ UI_PAGE = r"""<!doctype html>
                                 <button id="add-gliner2-label-button" class="secondary" type="button"><span aria-hidden="true">+</span> Add Label</button>
                             </div>
                             <div id="gliner2-label-settings" class="pii-list" aria-label="GLiNER2 label settings"></div>
+                            <div class="save-row">
+                                <span id="label-config-note" class="save-note" role="status" aria-live="polite">GLiNER2 labels and regex checks are saved together.</span>
+                            </div>
                         </div>
                     </section>
                     <section class="section" aria-labelledby="checks-title">
@@ -1068,6 +1071,9 @@ UI_PAGE = r"""<!doctype html>
                                 <button id="add-regex-check-button" class="secondary" type="button"><span aria-hidden="true">+</span> Add check</button>
                             </div>
                             <div id="pii-settings" class="pii-list" aria-label="PII detection settings"></div>
+                            <div class="save-row">
+                                <span id="config-note" class="save-note" role="status" aria-live="polite">GLiNER2 labels and regex checks are saved together.</span>
+                            </div>
                         </div>
                     </section>
                     <section class="section tokenization-test" aria-labelledby="tokenization-test-title">

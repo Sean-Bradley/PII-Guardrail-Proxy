@@ -4,19 +4,19 @@
       "enabled": true
     },
     "full_name": {
-      "enabled": true
+      "enabled": false
     },
     "first_name": {
-      "enabled": true
+      "enabled": false
     },
     "middle_name": {
-      "enabled": true
+      "enabled": false
     },
     "last_name": {
-      "enabled": true
+      "enabled": false
     },
     "date_of_birth": {
-      "enabled": true
+      "enabled": false
     },
     "email": {
       "enabled": true
@@ -25,112 +25,112 @@
       "enabled": true
     },
     "address": {
-      "enabled": true
+      "enabled": false
     },
     "street_address": {
-      "enabled": true
+      "enabled": false
     },
     "city": {
-      "enabled": true
+      "enabled": false
     },
     "state_or_region": {
-      "enabled": true
+      "enabled": false
     },
     "postal_code": {
-      "enabled": true
+      "enabled": false
     },
     "country": {
-      "enabled": true
+      "enabled": false
     },
     "government_id": {
-      "enabled": true
+      "enabled": false
     },
     "national_id_number": {
-      "enabled": true
+      "enabled": false
     },
     "passport_number": {
-      "enabled": true
+      "enabled": false
     },
     "drivers_license_number": {
-      "enabled": true
+      "enabled": false
     },
     "license_number": {
-      "enabled": true
+      "enabled": false
     },
     "tax_id": {
-      "enabled": true
+      "enabled": false
     },
     "tax_number": {
-      "enabled": true
+      "enabled": false
     },
     "bank_account": {
-      "enabled": true
+      "enabled": false
     },
     "account_number": {
-      "enabled": true
+      "enabled": false
     },
     "routing_number": {
-      "enabled": true
+      "enabled": false
     },
     "iban": {
-      "enabled": true
+      "enabled": false
     },
     "payment_card": {
-      "enabled": true
+      "enabled": false
     },
     "card_number": {
-      "enabled": true
+      "enabled": false
     },
     "card_expiry": {
-      "enabled": true
+      "enabled": false
     },
     "card_cvv": {
-      "enabled": true
+      "enabled": false
     },
     "username": {
-      "enabled": true
+      "enabled": false
     },
     "ip_address": {
-      "enabled": true
+      "enabled": false
     },
     "account_id": {
-      "enabled": true
+      "enabled": false
     },
     "sensitive_account_id": {
-      "enabled": true
+      "enabled": false
     },
     "password": {
-      "enabled": true
+      "enabled": false
     },
     "secret": {
-      "enabled": true
+      "enabled": false
     },
     "api_key": {
-      "enabled": true
+      "enabled": false
     },
     "access_token": {
-      "enabled": true
+      "enabled": false
     },
     "recovery_code": {
-      "enabled": true
+      "enabled": false
     },
     "sensitive_date": {
-      "enabled": true
+      "enabled": false
     },
     "document_date": {
-      "enabled": true
+      "enabled": false
     },
     "expiration_date": {
-      "enabled": true
+      "enabled": false
     },
     "transaction_date": {
-      "enabled": true
+      "enabled": false
     },
     "url": {
       "enabled": true
     },
     "file_name": {
-      "enabled": true
+      "enabled": false
     }
   },
   "checks": {
