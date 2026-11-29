@@ -1,268 +1,175 @@
 {
   "gliner2_labels": {
     "person": {
-      "priority": 80,
       "enabled": true
     },
     "full_name": {
-      "priority": 90,
       "enabled": true
     },
     "first_name": {
-      "priority": 70,
       "enabled": true
     },
     "middle_name": {
-      "priority": 70,
       "enabled": true
     },
     "last_name": {
-      "priority": 70,
       "enabled": true
     },
     "date_of_birth": {
-      "priority": 100,
       "enabled": true
     },
     "email": {
-      "priority": 100,
       "enabled": true
     },
     "phone_number": {
-      "priority": 100,
       "enabled": true
     },
     "address": {
-      "priority": 100,
       "enabled": true
     },
     "street_address": {
-      "priority": 100,
       "enabled": true
     },
     "city": {
-      "priority": 100,
       "enabled": true
     },
     "state_or_region": {
-      "priority": 100,
       "enabled": true
     },
     "postal_code": {
-      "priority": 100,
       "enabled": true
     },
     "country": {
-      "priority": 100,
       "enabled": true
     },
     "government_id": {
-      "priority": 100,
       "enabled": true
     },
     "national_id_number": {
-      "priority": 100,
       "enabled": true
     },
     "passport_number": {
-      "priority": 100,
       "enabled": true
     },
     "drivers_license_number": {
-      "priority": 100,
       "enabled": true
     },
     "license_number": {
-      "priority": 100,
       "enabled": true
     },
     "tax_id": {
-      "priority": 100,
       "enabled": true
     },
     "tax_number": {
-      "priority": 100,
       "enabled": true
     },
     "bank_account": {
-      "priority": 100,
       "enabled": true
     },
     "account_number": {
-      "priority": 100,
       "enabled": true
     },
     "routing_number": {
-      "priority": 100,
       "enabled": true
     },
     "iban": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "payment_card": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "card_number": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "card_expiry": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "card_cvv": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "username": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "ip_address": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "account_id": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "sensitive_account_id": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "password": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "secret": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "api_key": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "access_token": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "recovery_code": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "sensitive_date": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "document_date": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "expiration_date": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "transaction_date": {
-      "priority": 100,
-      "enabled": false
+      "enabled": true
     },
     "url": {
-      "priority": 100,
+      "enabled": true
+    },
+    "filename": {
       "enabled": true
     }
   },
   "checks": {
     "email": {
-      "display_name": "Email",
       "enabled": false,
-      "regex": "\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b",
-      "regulatory_frameworks": [
-        "gdpr",
-        "ccpa"
-      ]
+      "regex": "\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b"
     },
     "credit_card_pan": {
-      "display_name": "Credit Card",
       "enabled": false,
-      "regex": "\\b(?:\\d[ -]*){15}\\d\\b",
-      "regulatory_frameworks": [
-        "gdpr",
-        "ccpa",
-        "pci_dss"
-      ]
+      "regex": "\\b(?:\\d[ -]*){15}\\d\\b"
     },
     "phone_number": {
-      "display_name": "Phone",
       "enabled": false,
-      "regex": "(?<!\\w)(?:\\+\\d{1,3}[ .-]?)?(?:\\(?\\d{2,5}\\)?[ .-]?)\\d{3,4}[ .-]?\\d{3,4}(?!\\w)",
-      "regulatory_frameworks": [
-        "gdpr",
-        "ccpa"
-      ]
+      "regex": "(?<!\\w)(?:\\+\\d{1,3}[ .-]?)?(?:\\(?\\d{2,5}\\)?[ .-]?)\\d{3,4}[ .-]?\\d{3,4}(?!\\w)"
     },
     "ssn": {
-      "display_name": "SSN",
       "enabled": false,
-      "regex": "\\b(?!000|666|9\\d{2})\\d{3}-(?!00)\\d{2}-(?!0000)\\d{4}\\b",
-      "regulatory_frameworks": [
-        "gdpr",
-        "ccpa"
-      ]
+      "regex": "\\b(?!000|666|9\\d{2})\\d{3}-(?!00)\\d{2}-(?!0000)\\d{4}\\b"
     },
     "ip_address": {
-      "display_name": "IP Address",
       "enabled": false,
-      "regex": "\\b(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\b",
-      "regulatory_frameworks": [
-        "gdpr",
-        "ccpa"
-      ]
+      "regex": "\\b(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\b"
     },
     "medical_record_number": {
-      "display_name": "Medical Record Number",
       "enabled": false,
-      "regex": "(?i)\\b(?:MRN|Medical\\s*Record(?:\\s*(?:No|Number|#))?|Patient\\s*ID|Hospital\\s*(?:No|Number|#)|Chart\\s*(?:No|Number|#))[\\s:#-]*([A-Z]{0,3}\\d{5,10}[A-Z0-9]?)\\b",
-      "regulatory_frameworks": [
-        "gdpr",
-        "ccpa",
-        "hipaa"
-      ]
-    },
-    "medical_diagnosis": {
-      "display_name": "Medical Diagnosis",
-      "enabled": false,
-      "regex": null,
-      "regulatory_frameworks": [
-        "gdpr",
-        "ccpa",
-        "hipaa"
-      ]
+      "regex": "(?i)\\b(?:MRN|Medical\\s*Record(?:\\s*(?:No|Number|#))?|Patient\\s*ID|Hospital\\s*(?:No|Number|#)|Chart\\s*(?:No|Number|#))[\\s:#-]*([A-Z]{0,3}\\d{5,10}[A-Z0-9]?)\\b"
     },
     "date_of_birth": {
-      "display_name": "DOB",
       "enabled": false,
-      "regex": "\\b(?:0?[1-9]|[12]\\d|3[01])[/-](?:0?[1-9]|1[0-2])[/-](?:19|20)\\d{2}\\b",
-      "regulatory_frameworks": [
-        "gdpr",
-        "ccpa",
-        "hipaa"
-      ]
+      "regex": "\\b(?:0?[1-9]|[12]\\d|3[01])[/-](?:0?[1-9]|1[0-2])[/-](?:19|20)\\d{2}\\b"
     },
     "cvv": {
-      "display_name": "CCV",
       "enabled": false,
-      "regex": "(?i)\\b(?:CVV|CVC|CVV2|CVC2|security code)\\s*[:#-]?\\s*\\d{3,4}\\b",
-      "regulatory_frameworks": [
-        "gdpr",
-        "pci_dss"
-      ]
+      "regex": "(?i)\\b(?:CVV|CVC|CVV2|CVC2|security code)\\s*[:#-]?\\s*\\d{3,4}\\b"
     }
   },
-  "VLLM_BASE_URL": "",
-  "VLLM_API_KEY": "",
-  "PROXY_API_KEY": "",
-  "DEBUG_LOG_DOWNSTREAM_REQUESTS": false,
+  "VLLM_BASE_URL": "http://192.168.1.19:1234/v1",
+  "VLLM_API_KEY": "12345",
+  "PROXY_API_KEY": "ddf2f62547d60d18f01768dda2b75c59dacdb28a7bdb6b13d5ce0a8420402235",
+  "DEBUG_LOG_DOWNSTREAM_REQUESTS": true,
   "DEBUG_LOG_CLIENT_RESPONSES": false
 }

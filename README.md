@@ -49,8 +49,11 @@ save the Proxy API Key from Application settings to persist it in the JSON file.
 
 The console shows aggregate tokenization counts from the audit log and provides controls
 for the upstream URL/key, client-facing Proxy API Key, GLiNER2 labels, and regex PII
-checks. Enabled regex checks run first; GLiNER2 analyzes the resulting text as a
-second pass. Label settings include enabled state and priority.
+checks. GLiNER2 analyzes text first, followed by enabled regex checks.
+GLiNER2 labels can be enabled or disabled.
+GLiNER2 labels and regex checks can be added or deleted, with those changes saved
+immediately to `ui-config.json`.
+Edits to existing checks and other settings still require Save Settings.
 Settings are persisted to `UI_CONFIG_FILE`,
 which defaults to `./data/ui-config.json` relative to the process working directory.
 The file contains the upstream and proxy API keys, so keep it private. In Docker, mount
@@ -127,8 +130,9 @@ Each tokenization creates a JSONL record like:
 {"timestamp":"2026-11-23T12:00:00+00:00","direction":"inbound","reason":"email","count":1}
 ```
 
-The matched text and generated token are never included. The log file is `/app/logs/redactions.jsonl`
-inside the container; mount `/app/logs` to persist it.
+The matched text and generated token are never included. By default, the log file is
+`./logs/redactions.jsonl` relative to the process working directory (`/app/logs/redactions.jsonl`
+inside the container); mount `/app/logs` to persist it.
 
 **Reset Counters** starts a new statistics baseline without deleting prior audit
 records. The reset marker and subsequent tokenizations remain in the JSONL log.
@@ -143,8 +147,8 @@ records. The reset marker and subsequent tokenizations remain in the JSONL log.
    only while that request is being processed and is not persisted. Regex rules do
    not identify every kind of PII or obfuscated text, and GLiNER2 may also miss PII.
    Test both passes against your data and consider Microsoft Presidio plus suitable
-   recognizers for a production deployment. GLiNER2 runs after the regex checks;
-   when it reports overlapping spans, the highest-priority label determines the token.
+   recognizers for a production deployment. GLiNER2 runs before the regex checks;
+   when it reports overlapping spans, the highest-confidence detection supplies the token label.
 2. **PII analysis scope and RAG.** PII detection/tokenization is applied only to
    `/v1/chat/completions`; other v1 routes such as `/v1/models` pass through unchanged.
    Chat request JSON fields are inspected recursively, including messages and tool

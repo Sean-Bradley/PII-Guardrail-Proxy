@@ -27,6 +27,14 @@ DEBUG_OPTION_KEYS = (
 )
 
 
+def remove_gliner2_priorities(config: Dict[str, Any]) -> None:
+    labels = config.get("gliner2_labels")
+    if isinstance(labels, dict):
+        for settings in labels.values():
+            if isinstance(settings, dict):
+                settings.pop("priority", None)
+
+
 def load_startup_ui_config() -> Dict[str, Any]:
     if not UI_CONFIG_FILE.exists():
         return {}
@@ -37,6 +45,7 @@ def load_startup_ui_config() -> Dict[str, Any]:
         raise RuntimeError("Unable to load UI configuration") from exc
     if not isinstance(config, dict):
         raise RuntimeError("UI configuration must be a JSON object")
+    remove_gliner2_priorities(config)
     return config
 
 
@@ -67,7 +76,7 @@ def tokenize_pii(
 ) -> str:
     """
     Detect and tokenize PII, safely handling overlapping spans.
-    Higher-priority labels win when detected spans overlap.
+    The highest-confidence detection supplies the label for each overlap.
     """
 
     if not labels:
@@ -139,11 +148,10 @@ def tokenize_pii(
 
         original = text[start:end]
 
-        # Choose the most appropriate label.
+        # Choose the highest-confidence label, using span length as a tie-breaker.
         winner = max(
             cluster,
             key=lambda item: (
-                labels[item["label"]]["priority"],
                 item["confidence"],
                 item["end"] - item["start"],
             ),
@@ -169,20 +177,10 @@ MODEL_DIR = Path(__file__).parent / "models" / "gliner2"
 
 model = GLiNER2.from_pretrained(
     str(MODEL_DIR),
-    map_location="cpu",
+    #map_location="cpu",
     local_files_only=True,
 )
 
-
-# ---------------------------------------------------------------------------
-# Setup logs folder
-# ---------------------------------------------------------------------------
-
-AUDIT_LOG_FILE = os.getenv("AUDIT_LOG_FILE", "/logs/redactions.jsonl")
-
-# Ensure the log directory exists
-log_path = Path(AUDIT_LOG_FILE)
-log_path.parent.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -211,7 +209,7 @@ if not isinstance(configured_proxy_api_key, str):
         "PROXY_API_KEY must be a string in ui-config.json or the environment."
     )
 PROXY_API_KEY = configured_proxy_api_key.strip()
-AUDIT_LOG_FILE = os.getenv("AUDIT_LOG_FILE", "/tmp/pii-guardrail-logs/redactions.jsonl")
+AUDIT_LOG_FILE = os.getenv("AUDIT_LOG_FILE", "./logs/redactions.jsonl")
 UPSTREAM_TIMEOUT = float(os.getenv("UPSTREAM_TIMEOUT", "300"))
 STREAM_HOLD_BACK = int(os.getenv("STREAM_HOLD_BACK", "512"))
 UI_ACCESS_KEY = os.getenv("UI_ACCESS_KEY", "")
@@ -298,7 +296,7 @@ def audit_counter_reset() -> None:
 # ---------------------------------------------------------------------------
 def compile_redaction_checks(
     config: Dict[str, Any],
-) -> list[Tuple[str, str, re.Pattern[str]]]:
+) -> list[Tuple[str, re.Pattern[str]]]:
     checks = config.get("checks")
     if not isinstance(checks, dict):
         return []
@@ -318,13 +316,7 @@ def compile_redaction_checks(
         except re.error as exc:
             raise ValueError(f"Invalid regex for PII check '{key}'") from exc
 
-        display_name = settings.get("display_name")
-        label = (
-            display_name.strip().upper()
-            if isinstance(display_name, str) and display_name.strip()
-            else str(key).upper()
-        )
-        compiled_checks.append((str(key), label, pattern))
+        compiled_checks.append((str(key), pattern))
 
     return compiled_checks
 
@@ -345,15 +337,11 @@ def compile_gliner2_labels(config: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
             raise ValueError(f"GLiNER2 label '{label}' must be an object")
 
         enabled = settings.get("enabled")
-        priority = settings.get("priority")
         if not isinstance(enabled, bool):
             raise ValueError(f"GLiNER2 label '{label}' enabled must be a boolean")
-        if not isinstance(priority, int) or isinstance(priority, bool):
-            raise ValueError(f"GLiNER2 label '{label}' priority must be an integer")
         if enabled:
             active_labels[label] = {
                 "enabled": True,
-                "priority": priority,
             }
 
     return active_labels
@@ -364,23 +352,23 @@ ACTIVE_GLINER2_LABELS = compile_gliner2_labels(STARTUP_UI_CONFIG)
 def tokenize_text(value: str, token_vault: TokenVault) -> Tuple[str, Counter]:
     counts = Counter()
 
-    for check_key, display_name, pattern in ACTIVE_REDACTION_CHECKS:
+    value = tokenize_pii(
+        value, model, ACTIVE_GLINER2_LABELS, token_vault, counts=counts
+    )
 
-        def sub(match, reason=check_key, label=display_name):
+    for check_key, pattern in ACTIVE_REDACTION_CHECKS:
+
+        def sub(match, reason=check_key, label=check_key.upper()):
             counts[reason] += 1
             return token_vault.tokenize(match.group(0), label, reason=reason)
 
         value = pattern.sub(sub, value)
 
-    value = tokenize_pii(
-        value, model, ACTIVE_GLINER2_LABELS, token_vault, counts=counts
-    )
-
     return value, counts
 
 
-def tokenize_json(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
-    """Recursively tokenize every string in a JSON-compatible object."""
+def tokenize_content(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
+    """Recursively tokenize string values in message content."""
     total = Counter()
     if isinstance(value, str):
         tokenized, counts = tokenize_text(value, token_vault)
@@ -389,21 +377,44 @@ def tokenize_json(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
     if isinstance(value, list):
         output = []
         for item in value:
-            tokenized, counts = tokenize_json(item, token_vault)
+            tokenized, counts = tokenize_content(item, token_vault)
             output.append(tokenized)
             total.update(counts)
         return output, total
     if isinstance(value, dict):
         output = {}
         for key, item in value.items():
-            # Keys are also user-controlled in tool/function payloads.
-            safe_key, key_counts = tokenize_text(str(key), token_vault)
-            safe_value, value_counts = tokenize_json(item, token_vault)
-            output[safe_key] = safe_value
-            total.update(key_counts)
+            safe_value, value_counts = tokenize_content(item, token_vault)
+            output[key] = safe_value
             total.update(value_counts)
         return output, total
     return value, total
+
+
+def tokenize_chat_messages(
+    payload: Any, token_vault: TokenVault
+) -> Tuple[Any, Counter]:
+    """Tokenize only content values in the chat-completions messages array."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+        return payload, Counter()
+
+    tokenized_payload = dict(payload)
+    tokenized_messages = []
+    total = Counter()
+    for message in payload["messages"]:
+        if not isinstance(message, dict) or "content" not in message:
+            tokenized_messages.append(message)
+            continue
+
+        tokenized_message = dict(message)
+        tokenized_message["content"], counts = tokenize_content(
+            message["content"], token_vault
+        )
+        tokenized_messages.append(tokenized_message)
+        total.update(counts)
+
+    tokenized_payload["messages"] = tokenized_messages
+    return tokenized_payload, total
 
 
 def restore_json(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
@@ -504,6 +515,7 @@ def read_ui_config() -> Dict[str, Any]:
             )
     for key in DEBUG_OPTION_KEYS:
         config.pop(key, None)
+    remove_gliner2_priorities(config)
     config.setdefault("VLLM_BASE_URL", VLLM_BASE_URL)
     config.setdefault("VLLM_API_KEY", VLLM_API_KEY)
     config.setdefault("PROXY_API_KEY", PROXY_API_KEY)
@@ -533,6 +545,7 @@ def save_ui_config(config: Dict[str, Any]) -> None:
             debug_options[key] = value
     for key in DEBUG_OPTION_KEYS:
         config.pop(key, None)
+    remove_gliner2_priorities(config)
     config.update(debug_options)
 
     UI_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -667,9 +680,6 @@ UI_PAGE = r"""<!doctype html>
             --orange: #e8794f;
             --field: #fbfcfa;
             --row: #fcfdfb;
-            --tag-text: #355449;
-            --tag-bg: #eaf2eb;
-            --tag-line: #d6e4d8;
             --divider: #edf0ed;
             --error: #a63c27;
             --panel-shadow: rgba(28, 54, 41, .07);
@@ -692,9 +702,6 @@ UI_PAGE = r"""<!doctype html>
             --orange: #f1936c;
             --field: #18221d;
             --row: #1c2721;
-            --tag-text: #c4e4ce;
-            --tag-bg: #293d32;
-            --tag-line: #3d5a49;
             --divider: #344139;
             --error: #ff9a83;
             --panel-shadow: rgba(0, 0, 0, .22);
@@ -831,14 +838,15 @@ UI_PAGE = r"""<!doctype html>
         .pii-key { display: block; margin-top: 3px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
         .enabled-toggle { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; margin: 0; font-size: 13px; }
         .enabled-toggle input { width: 17px; height: 17px; margin: 0; accent-color: var(--green); }
-        .pii-fields { display: grid; grid-template-columns: minmax(150px, .7fr) minmax(0, 1.7fr); gap: 13px 16px; }
+        .pii-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 13px 16px; }
+        .pii-row-actions { display: flex; align-items: center; gap: 12px; }
+        .delete-check-button { display: grid; width: 36px; min-height: 36px; flex: 0 0 auto; place-items: center; padding: 7px; color: var(--error); }
+        .delete-check-button svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+        .regex-check-toolbar { display: flex; justify-content: flex-end; margin-bottom: 12px; }
         .setting-field { min-width: 0; }
         .setting-field label { margin-bottom: 6px; font-size: 12px; }
         .setting-field select { width: 100%; min-height: 41px; padding: 8px 10px; color: var(--ink); background: var(--field); border: 1px solid var(--line-strong); border-radius: 5px; }
         .setting-field textarea { min-height: 72px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; }
-        .framework-field { grid-column: 1 / -1; }
-        .framework-tags { display: flex; flex-wrap: wrap; gap: 6px; min-height: 27px; }
-        .framework-tag { padding: 5px 8px; color: var(--tag-text); background: var(--tag-bg); border: 1px solid var(--tag-line); border-radius: 4px; font-size: 11px; font-weight: 700; }
         .empty-settings { margin: 4px 0; color: var(--muted); font-size: 13px; }
         .save-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 12px; }
         .save-note { color: var(--muted); font-size: 13px; }
@@ -909,7 +917,7 @@ UI_PAGE = r"""<!doctype html>
                 </div>
                 <div class="head-actions">
                     <button id="refresh-button" class="secondary" type="button">Refresh</button>
-                    <button id="reset-counters-button" class="secondary" type="button">Reset</button>
+                    <button id="reset-counters-button" class="secondary" type="button">Reset Counters</button>
                     <span id="reset-counters-status" class="reset-counters-status" role="status" aria-live="polite"></span>
                     <button id="logout-button" class="secondary" type="button">Lock console</button>
                 </div>
@@ -962,29 +970,35 @@ UI_PAGE = r"""<!doctype html>
                             </div>
                         </div>
                     </section>
-                    <section class="section" aria-labelledby="checks-title">
-                        <div class="section-head">
-                            <h2 id="checks-title">PII Checks</h2>
-                            <button class="secondary panel-toggle" type="button" aria-controls="pii-checks-content" aria-expanded="false" aria-label="Expand PII Checks" data-panel-title="PII Checks">Expand</button>
-                        </div>
-                        <div id="pii-checks-content" hidden>
-                            <p class="section-note">Enabled regex checks run first; GLiNER2 analyzes the remaining text.</p>
-                            <div id="pii-settings" class="pii-list" aria-label="PII detection settings"></div>
-                            <div class="save-row">
-                                <span id="config-note" class="save-note" role="status" aria-live="polite">GLiNER2 labels and regex checks are saved together.</span>
-                            </div>
-                        </div>
-                    </section>
                     <section class="section" aria-labelledby="gliner2-labels-title">
                         <div class="section-head">
                             <h2 id="gliner2-labels-title">GLiNER2 Labels</h2>
                             <button class="secondary panel-toggle" type="button" aria-controls="gliner2-label-content" aria-expanded="false" aria-label="Expand GLiNER2 Labels" data-panel-title="GLiNER2 Labels">Expand</button>
                         </div>
                         <div id="gliner2-label-content" hidden>
-                            <p class="section-note">Second-pass detection. Higher-priority labels win when spans overlap.</p>
+                            <p class="section-note">First-pass detection. For overlapping spans, the highest-confidence detection supplies the token label.</p>
+                            <div class="regex-check-toolbar">
+                                <button id="add-gliner2-label-button" class="secondary" type="button"><span aria-hidden="true">+</span> Add Label</button>
+                            </div>
                             <div id="gliner2-label-settings" class="pii-list" aria-label="GLiNER2 label settings"></div>
                             <div class="save-row">
                                 <span id="label-config-note" class="save-note" role="status" aria-live="polite">GLiNER2 labels and regex checks are saved together.</span>
+                            </div>
+                        </div>
+                    </section>
+                    <section class="section" aria-labelledby="checks-title">
+                        <div class="section-head">
+                            <h2 id="checks-title">Regex Checks</h2>
+                            <button class="secondary panel-toggle" type="button" aria-controls="pii-checks-content" aria-expanded="false" aria-label="Expand Regex Checks" data-panel-title="Regex Checks">Expand</button>
+                        </div>
+                        <div id="pii-checks-content" hidden>
+                            <p class="section-note">Enabled regex checks run after GLiNER2 to catch PII it may have missed.</p>
+                            <div class="regex-check-toolbar">
+                                <button id="add-regex-check-button" class="secondary" type="button"><span aria-hidden="true">+</span> Add check</button>
+                            </div>
+                            <div id="pii-settings" class="pii-list" aria-label="PII detection settings"></div>
+                            <div class="save-row">
+                                <span id="config-note" class="save-note" role="status" aria-live="polite">GLiNER2 labels and regex checks are saved together.</span>
                             </div>
                         </div>
                     </section>
@@ -1015,6 +1029,40 @@ UI_PAGE = r"""<!doctype html>
                 <button id="save-proxy-key" class="primary" type="button">Save key</button>
             </div>
         </dialog>
+        <dialog id="regex-check-dialog" class="key-dialog" aria-labelledby="regex-check-dialog-title" aria-describedby="regex-check-dialog-description">
+            <h2 id="regex-check-dialog-title">Add Regex Check</h2>
+            <form id="regex-check-form">
+                <label for="regex-check-name">Check name</label>
+                <input id="regex-check-name" type="text" autocomplete="off" required>
+                <label for="regex-check-pattern">Regex pattern</label>
+                <textarea id="regex-check-pattern" rows="4" required></textarea>
+                <label class="enabled-toggle" for="regex-check-enabled">
+                    <input id="regex-check-enabled" type="checkbox" checked>
+                    Enabled
+                </label>
+                <p id="regex-check-dialog-note" class="key-dialog-note" role="alert" aria-live="polite"></p>
+                <div class="key-dialog-actions">
+                    <button id="cancel-regex-check" class="secondary" type="button">Cancel</button>
+                    <button class="primary" type="submit">Add check</button>
+                </div>
+            </form>
+        </dialog>
+        <dialog id="gliner2-label-dialog" class="key-dialog" aria-labelledby="gliner2-label-dialog-title">
+            <h2 id="gliner2-label-dialog-title">Add GLiNER2 Label</h2>
+            <form id="gliner2-label-form">
+                <label for="gliner2-label-name">Label</label>
+                <input id="gliner2-label-name" type="text" autocomplete="off" required>
+                <label class="enabled-toggle" for="gliner2-label-enabled">
+                    <input id="gliner2-label-enabled" type="checkbox" checked>
+                    Enabled
+                </label>
+                <p id="gliner2-label-dialog-note" class="key-dialog-note" role="alert" aria-live="polite"></p>
+                <div class="key-dialog-actions">
+                    <button id="cancel-gliner2-label" class="secondary" type="button">Cancel</button>
+                    <button class="primary" type="submit">Add Label</button>
+                </div>
+            </form>
+        </dialog>
     </main>
     <script>
         const loginView = document.querySelector("#login-view");
@@ -1040,9 +1088,21 @@ UI_PAGE = r"""<!doctype html>
         const proxyKeyDialog = document.querySelector("#proxy-key-dialog");
         const generatedProxyKey = document.querySelector("#generated-proxy-key");
         const proxyKeyDialogNote = document.querySelector("#proxy-key-dialog-note");
+        const regexCheckDialog = document.querySelector("#regex-check-dialog");
+        const regexCheckForm = document.querySelector("#regex-check-form");
+        const regexCheckNameInput = document.querySelector("#regex-check-name");
+        const regexCheckPatternInput = document.querySelector("#regex-check-pattern");
+        const regexCheckEnabledInput = document.querySelector("#regex-check-enabled");
+        const regexCheckDialogNote = document.querySelector("#regex-check-dialog-note");
+        const gliner2LabelDialog = document.querySelector("#gliner2-label-dialog");
+        const gliner2LabelForm = document.querySelector("#gliner2-label-form");
+        const gliner2LabelNameInput = document.querySelector("#gliner2-label-name");
+        const gliner2LabelEnabledInput = document.querySelector("#gliner2-label-enabled");
+        const gliner2LabelDialogNote = document.querySelector("#gliner2-label-dialog-note");
         let loadedConfig = {};
         let pendingProxyApiKey = "";
         let settingsRevision = 0;
+        let regexCheckFieldId = 0;
 
         function setConfigNote(message) {
             for (const note of configNotes) note.textContent = message;
@@ -1135,6 +1195,103 @@ UI_PAGE = r"""<!doctype html>
             return field;
         }
 
+        function createRegexCheckRow(key, entry) {
+            const row = document.createElement("article");
+            row.className = "pii-row";
+            row.dataset.configKey = key;
+
+            const header = document.createElement("div");
+            header.className = "pii-row-head";
+            const title = document.createElement("div");
+            title.className = "pii-title";
+            const heading = document.createElement("h3");
+            heading.textContent = key.replaceAll("_", " ");
+            title.append(heading);
+
+            const actions = document.createElement("div");
+            actions.className = "pii-row-actions";
+            const enabledLabel = document.createElement("label");
+            enabledLabel.className = "enabled-toggle";
+            const enabled = document.createElement("input");
+            enabled.type = "checkbox";
+            enabled.checked = entry.enabled === true;
+            enabled.dataset.setting = "enabled";
+            enabledLabel.append(enabled, document.createTextNode("Enabled"));
+
+            const deleteButton = document.createElement("button");
+            deleteButton.className = "secondary delete-check-button";
+            deleteButton.type = "button";
+            deleteButton.setAttribute("aria-label", `Delete ${key.replaceAll("_", " ")}`);
+            deleteButton.title = `Delete ${key.replaceAll("_", " ")}`;
+            const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+            icon.setAttribute("viewBox", "0 0 24 24");
+            icon.setAttribute("aria-hidden", "true");
+            icon.setAttribute("focusable", "false");
+            const iconPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+            iconPath.setAttribute(
+                "d",
+                "M4 7h16M10 11v6m4-6v6M5 7l1 14h12l1-14M9 7V4h6v3"
+            );
+            icon.append(iconPath);
+            deleteButton.append(icon);
+            deleteButton.addEventListener("click", async () => {
+                if (
+                    !window.confirm(
+                        `Delete "${key}"?`
+                    )
+                ) {
+                    return;
+                }
+                if (floatingSaveButton.disabled) {
+                    setConfigNote("Wait for the current operation to finish before deleting a check.");
+                    return;
+                }
+
+                deleteButton.disabled = true;
+                floatingSaveButton.disabled = true;
+                try {
+                    await requestJson("/api/ui/checks", {
+                        method: "DELETE",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ name: key }),
+                    });
+                    delete loadedConfig.checks[key];
+                    row.remove();
+                    if (!settingsContainer.querySelector(".pii-row")) {
+                        const empty = document.createElement("p");
+                        empty.className = "empty-settings";
+                        empty.textContent = "No regex checks are configured.";
+                        settingsContainer.append(empty);
+                    }
+                    const hasPendingChanges = !floatingSaveButton.hidden;
+                    setConfigNote(
+                        hasPendingChanges
+                            ? "Regex check deleted and saved. Other pending changes still need Save Settings."
+                            : "Regex check deleted and saved."
+                    );
+                } catch (error) {
+                    setConfigNote(error.message);
+                } finally {
+                    deleteButton.disabled = false;
+                    floatingSaveButton.disabled = false;
+                }
+            });
+            actions.append(enabledLabel, deleteButton);
+            header.append(title, actions);
+
+            const fields = document.createElement("div");
+            fields.className = "pii-fields";
+            const regex = document.createElement("textarea");
+            regex.rows = 3;
+            regex.spellcheck = false;
+            regex.value = entry.regex == null ? "" : String(entry.regex);
+            regex.dataset.setting = "regex";
+            appendSettingField(fields, "Regex pattern", regex, "regex-" + (++regexCheckFieldId));
+
+            row.append(header, fields);
+            return row;
+        }
+
         function renderSettings(config) {
             settingsContainer.replaceChildren();
             let renderedCount = 0;
@@ -1146,75 +1303,13 @@ UI_PAGE = r"""<!doctype html>
             for (const [key, entry] of Object.entries(checks)) {
                 if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
                 renderedCount += 1;
-                const row = document.createElement("article");
-                row.className = "pii-row";
-                row.dataset.configKey = key;
-
-                const header = document.createElement("div");
-                header.className = "pii-row-head";
-                const title = document.createElement("div");
-                title.className = "pii-title";
-                const heading = document.createElement("h3");
-                heading.textContent = typeof entry.display_name === "string" && entry.display_name
-                    ? entry.display_name
-                    : key;
-                title.append(heading);
-                //const keyLabel = document.createElement("span");
-                //keyLabel.className = "pii-key";
-                //keyLabel.textContent = key;
-                //title.append(heading, keyLabel);               
-
-                const enabledLabel = document.createElement("label");
-                enabledLabel.className = "enabled-toggle";
-                const enabled = document.createElement("input");
-                enabled.type = "checkbox";
-                enabled.checked = entry.enabled === true;
-                enabled.dataset.setting = "enabled";
-                enabledLabel.append(enabled, document.createTextNode("Enabled"));
-                header.append(title, enabledLabel);
-
-                const fields = document.createElement("div");
-                fields.className = "pii-fields";
-                const regex = document.createElement("textarea");
-                regex.rows = 3;
-                regex.spellcheck = false;
-                regex.value = entry.regex == null ? "" : String(entry.regex);
-                regex.dataset.setting = "regex";
-                appendSettingField(fields, "Regex pattern", regex, "regex-" + renderedCount);
-
-                const frameworkField = document.createElement("div");
-                frameworkField.className = "setting-field framework-field";
-                const frameworkLabel = document.createElement("span");
-                frameworkLabel.className = "stat-label";
-                frameworkLabel.textContent = "Regulatory frameworks";
-                const frameworks = document.createElement("div");
-                frameworks.className = "framework-tags";
-                const frameworkValues = Array.isArray(entry.regulatory_frameworks)
-                    ? entry.regulatory_frameworks
-                    : [];
-                if (frameworkValues.length) {
-                    for (const framework of frameworkValues) {
-                        const tag = document.createElement("span");
-                        tag.className = "framework-tag";
-                        tag.textContent = String(framework).toUpperCase();
-                        frameworks.append(tag);
-                    }
-                } else {
-                    const none = document.createElement("span");
-                    none.className = "section-note";
-                    none.textContent = "None specified";
-                    frameworks.append(none);
-                }
-                frameworkField.append(frameworkLabel, frameworks);
-                fields.append(frameworkField);
-                row.append(header, fields);
-                settingsContainer.append(row);
+                settingsContainer.append(createRegexCheckRow(key, entry));
             }
 
             if (!renderedCount) {
                 const empty = document.createElement("p");
                 empty.className = "empty-settings";
-                empty.textContent = "No PII settings are configured.";
+                empty.textContent = "No regex checks are configured.";
                 settingsContainer.append(empty);
             }
         }
@@ -1230,46 +1325,99 @@ UI_PAGE = r"""<!doctype html>
             for (const [key, entry] of Object.entries(labels)) {
                 if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
                 renderedCount += 1;
-                const row = document.createElement("article");
-                row.className = "pii-row";
-                row.dataset.configKey = key;
-
-                const header = document.createElement("div");
-                header.className = "pii-row-head";
-                const title = document.createElement("div");
-                title.className = "pii-title";
-                const heading = document.createElement("h3");
-                heading.textContent = key;
-                title.append(heading);
-
-                const enabledLabel = document.createElement("label");
-                enabledLabel.className = "enabled-toggle";
-                const enabled = document.createElement("input");
-                enabled.type = "checkbox";
-                enabled.checked = entry.enabled === true;
-                enabled.dataset.setting = "enabled";
-                enabledLabel.append(enabled, document.createTextNode("Enabled"));
-                header.append(title, enabledLabel);
-
-                const fields = document.createElement("div");
-                fields.className = "pii-fields";
-                const priority = document.createElement("input");
-                priority.type = "number";
-                priority.step = "1";
-                priority.value = Number.isInteger(entry.priority) ? String(entry.priority) : "50";
-                priority.dataset.setting = "priority";
-                appendSettingField(fields, "Priority", priority, "gliner2-priority-" + renderedCount);
-
-                row.append(header, fields);
-                labelSettingsContainer.append(row);
+                labelSettingsContainer.append(createGliner2LabelRow(key, entry));
             }
 
             if (!renderedCount) {
-                const empty = document.createElement("p");
-                empty.className = "empty-settings";
-                empty.textContent = "No GLiNER2 labels are configured.";
-                labelSettingsContainer.append(empty);
+                appendEmptyGliner2Labels();
             }
+        }
+
+        function appendEmptyGliner2Labels() {
+            const empty = document.createElement("p");
+            empty.className = "empty-settings";
+            empty.textContent = "No GLiNER2 labels are configured.";
+            labelSettingsContainer.append(empty);
+        }
+
+        function createGliner2LabelRow(key, entry) {
+            const row = document.createElement("article");
+            row.className = "pii-row";
+            row.dataset.configKey = key;
+
+            const header = document.createElement("div");
+            header.className = "pii-row-head";
+            const title = document.createElement("div");
+            title.className = "pii-title";
+            const heading = document.createElement("h3");
+            heading.textContent = key;
+            title.append(heading);
+
+            const actions = document.createElement("div");
+            actions.className = "pii-row-actions";
+            const enabledLabel = document.createElement("label");
+            enabledLabel.className = "enabled-toggle";
+            const enabled = document.createElement("input");
+            enabled.type = "checkbox";
+            enabled.checked = entry.enabled === true;
+            enabled.dataset.setting = "enabled";
+            enabledLabel.append(enabled, document.createTextNode("Enabled"));
+
+            const deleteButton = document.createElement("button");
+            deleteButton.className = "secondary delete-check-button";
+            deleteButton.type = "button";
+            deleteButton.setAttribute("aria-label", `Delete ${key}`);
+            deleteButton.title = `Delete ${key}`;
+            const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+            icon.setAttribute("viewBox", "0 0 24 24");
+            icon.setAttribute("aria-hidden", "true");
+            icon.setAttribute("focusable", "false");
+            const iconPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+            iconPath.setAttribute(
+                "d",
+                "M4 7h16M10 11v6m4-6v6M5 7l1 14h12l1-14M9 7V4h6v3"
+            );
+            icon.append(iconPath);
+            deleteButton.append(icon);
+            deleteButton.addEventListener("click", async () => {
+                if (!window.confirm(`Delete "${key}"?`)) {
+                    return;
+                }
+                if (floatingSaveButton.disabled) {
+                    setConfigNote("Wait for the current operation to finish before deleting a label.");
+                    return;
+                }
+
+                deleteButton.disabled = true;
+                floatingSaveButton.disabled = true;
+                try {
+                    await requestJson("/api/ui/labels", {
+                        method: "DELETE",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ name: key }),
+                    });
+                    delete loadedConfig.gliner2_labels[key];
+                    row.remove();
+                    if (!labelSettingsContainer.querySelector(".pii-row")) {
+                        appendEmptyGliner2Labels();
+                    }
+                    const hasPendingChanges = !floatingSaveButton.hidden;
+                    setConfigNote(
+                        hasPendingChanges
+                            ? "GLiNER2 label deleted and saved. Other pending changes still need Save Settings."
+                            : "GLiNER2 label deleted and saved."
+                    );
+                } catch (error) {
+                    setConfigNote(error.message);
+                } finally {
+                    deleteButton.disabled = false;
+                    floatingSaveButton.disabled = false;
+                }
+            });
+            actions.append(enabledLabel, deleteButton);
+            header.append(title, actions);
+            row.append(header);
+            return row;
         }
 
         function renderStats(stats) {
@@ -1307,6 +1455,31 @@ UI_PAGE = r"""<!doctype html>
         async function refreshStats() {
             renderStats(await requestJson("/api/ui/stats"));
         }
+
+        let automaticStatsRefreshInProgress = false;
+        async function automaticallyRefreshStats() {
+            if (
+                dashboard.classList.contains("hidden")
+                || automaticStatsRefreshInProgress
+            ) return;
+
+            automaticStatsRefreshInProgress = true;
+            try {
+                await refreshStats();
+            } catch (error) {
+                if (error.message === "UI authentication required") {
+                    showLogin("Your session expired. Enter the key again.");
+                } else if (error.message === "UI_ACCESS_KEY is not configured") {
+                    showLogin("Set UI_ACCESS_KEY in the process environment to enable console access.");
+                } else {
+                    setConfigNote("Unable to refresh counters: " + error.message);
+                }
+            } finally {
+                automaticStatsRefreshInProgress = false;
+            }
+        }
+
+        window.setInterval(automaticallyRefreshStats, 60_000);
 
         async function showDashboard() {
             try {
@@ -1376,12 +1549,7 @@ UI_PAGE = r"""<!doctype html>
                 for (const row of labelSettingsContainer.querySelectorAll(".pii-row")) {
                     const entry = config.gliner2_labels[row.dataset.configKey];
                     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-                    const priorityInput = row.querySelector('[data-setting="priority"]');
-                    if (!priorityInput.value || !Number.isInteger(priorityInput.valueAsNumber)) {
-                        throw new Error(`Priority for "${row.dataset.configKey}" must be an integer.`);
-                    }
                     entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
-                    entry.priority = priorityInput.valueAsNumber;
                 }
                 await requestJson("/api/ui/config", {
                     method: "PUT",
@@ -1400,6 +1568,158 @@ UI_PAGE = r"""<!doctype html>
                 floatingSaveButton.disabled = false;
             }
         }
+
+        document.querySelector("#add-regex-check-button").addEventListener("click", () => {
+            regexCheckForm.reset();
+            regexCheckDialogNote.textContent = "";
+            regexCheckDialogNote.removeAttribute("data-error");
+            regexCheckDialog.showModal();
+            regexCheckNameInput.focus();
+        });
+        document.querySelector("#cancel-regex-check").addEventListener("click", () => {
+            regexCheckDialog.close();
+        });
+        regexCheckForm.addEventListener("input", () => {
+            regexCheckDialogNote.textContent = "";
+            regexCheckDialogNote.removeAttribute("data-error");
+        });
+        regexCheckForm.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            if (floatingSaveButton.disabled) {
+                regexCheckDialogNote.textContent = "Wait for the current operation to finish before adding a check.";
+                regexCheckDialogNote.dataset.error = "true";
+                return;
+            }
+            const name = regexCheckNameInput.value.trim();
+            const pattern = regexCheckPatternInput.value;
+            if (!name) {
+                regexCheckDialogNote.textContent = "Enter a check name.";
+                regexCheckDialogNote.dataset.error = "true";
+                regexCheckNameInput.focus();
+                return;
+            }
+            if (!pattern.trim()) {
+                regexCheckDialogNote.textContent = "Enter a regex pattern.";
+                regexCheckDialogNote.dataset.error = "true";
+                regexCheckPatternInput.focus();
+                return;
+            }
+            if (!loadedConfig.checks || typeof loadedConfig.checks !== "object"
+                || Array.isArray(loadedConfig.checks)) {
+                loadedConfig.checks = {};
+            }
+            if (Object.hasOwn(loadedConfig.checks, name)) {
+                regexCheckDialogNote.textContent = "A check with that name already exists.";
+                regexCheckDialogNote.dataset.error = "true";
+                regexCheckNameInput.focus();
+                return;
+            }
+
+            const entry = {
+                enabled: regexCheckEnabledInput.checked,
+                regex: pattern,
+            };
+            const submitButton = regexCheckForm.querySelector('button[type="submit"]');
+            submitButton.disabled = true;
+            try {
+                await requestJson("/api/ui/checks", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ name, ...entry }),
+                });
+                Object.defineProperty(loadedConfig.checks, name, {
+                    value: entry,
+                    enumerable: true,
+                    configurable: true,
+                    writable: true,
+                });
+                settingsContainer.querySelector(".empty-settings")?.remove();
+                settingsContainer.append(createRegexCheckRow(name, entry));
+                const hasPendingChanges = !floatingSaveButton.hidden;
+                setConfigNote(
+                    hasPendingChanges
+                        ? "Regex check saved. Other pending changes still need Save Settings."
+                        : "Regex check added and saved."
+                );
+                regexCheckDialog.close();
+            } catch (error) {
+                regexCheckDialogNote.textContent = error.message;
+                regexCheckDialogNote.dataset.error = "true";
+            } finally {
+                submitButton.disabled = false;
+            }
+        });
+
+        document.querySelector("#add-gliner2-label-button").addEventListener("click", () => {
+            gliner2LabelForm.reset();
+            gliner2LabelDialogNote.textContent = "";
+            gliner2LabelDialogNote.removeAttribute("data-error");
+            gliner2LabelDialog.showModal();
+            gliner2LabelNameInput.focus();
+        });
+        document.querySelector("#cancel-gliner2-label").addEventListener("click", () => {
+            gliner2LabelDialog.close();
+        });
+        gliner2LabelForm.addEventListener("input", () => {
+            gliner2LabelDialogNote.textContent = "";
+            gliner2LabelDialogNote.removeAttribute("data-error");
+        });
+        gliner2LabelForm.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            if (floatingSaveButton.disabled) {
+                gliner2LabelDialogNote.textContent = "Wait for the current operation to finish before adding a label.";
+                gliner2LabelDialogNote.dataset.error = "true";
+                return;
+            }
+            const name = gliner2LabelNameInput.value.trim();
+            if (!name) {
+                gliner2LabelDialogNote.textContent = "Enter a label.";
+                gliner2LabelDialogNote.dataset.error = "true";
+                gliner2LabelNameInput.focus();
+                return;
+            }
+            if (!loadedConfig.gliner2_labels || typeof loadedConfig.gliner2_labels !== "object"
+                || Array.isArray(loadedConfig.gliner2_labels)) {
+                loadedConfig.gliner2_labels = {};
+            }
+            if (Object.hasOwn(loadedConfig.gliner2_labels, name)) {
+                gliner2LabelDialogNote.textContent = "A label with that name already exists.";
+                gliner2LabelDialogNote.dataset.error = "true";
+                gliner2LabelNameInput.focus();
+                return;
+            }
+
+            const entry = { enabled: gliner2LabelEnabledInput.checked };
+            const submitButton = gliner2LabelForm.querySelector('button[type="submit"]');
+            submitButton.disabled = true;
+            try {
+                await requestJson("/api/ui/labels", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ name, ...entry }),
+                });
+                Object.defineProperty(loadedConfig.gliner2_labels, name, {
+                    value: entry,
+                    enumerable: true,
+                    configurable: true,
+                    writable: true,
+                });
+                labelSettingsContainer.querySelector(".empty-settings")?.remove();
+                labelSettingsContainer.append(createGliner2LabelRow(name, entry));
+                const hasPendingChanges = !floatingSaveButton.hidden;
+                setConfigNote(
+                    hasPendingChanges
+                        ? "GLiNER2 label saved. Other pending changes still need Save Settings."
+                        : "GLiNER2 label added and saved."
+                );
+                gliner2LabelDialog.close();
+            } catch (error) {
+                gliner2LabelDialogNote.textContent = error.message;
+                gliner2LabelDialogNote.dataset.error = "true";
+            } finally {
+                submitButton.disabled = false;
+            }
+        });
 
         floatingSaveButton.addEventListener("click", saveSettings);
         document.addEventListener("keydown", (event) => {
@@ -1587,6 +1907,216 @@ async def get_ui_config(request: Request):
         config.pop("PROXY_API_KEY", "")
     )
     return JSONResponse(config, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/ui/checks")
+async def add_ui_regex_check(request: Request):
+    global ACTIVE_REDACTION_CHECKS
+
+    check_ui_auth(request)
+    body = await read_request_body_limited(request, 16 * 1024)
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Regex check must be valid JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400, detail="Regex check must be a JSON object"
+        )
+
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="Check name must be non-empty")
+    name = name.strip()
+
+    regex_value = payload.get("regex")
+    if not isinstance(regex_value, str) or not regex_value.strip():
+        raise HTTPException(status_code=400, detail="Regex pattern must be non-empty")
+    try:
+        re.compile(regex_value)
+    except re.error as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid regex for PII check '{name}'"
+        ) from exc
+
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        raise HTTPException(status_code=400, detail="Enabled must be a boolean")
+
+    config = read_ui_config()
+    checks = config.get("checks")
+    if checks is None:
+        checks = {}
+    elif not isinstance(checks, dict):
+        raise HTTPException(status_code=500, detail="Saved regex checks are invalid")
+    if name in checks:
+        raise HTTPException(
+            status_code=409, detail="A regex check with that name already exists"
+        )
+
+    checks[name] = {"enabled": enabled, "regex": regex_value}
+    config["checks"] = checks
+    try:
+        redaction_checks = compile_redaction_checks(config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        save_ui_config(config)
+    except (OSError, RuntimeError) as exc:
+        logging.exception("Unable to save regex check")
+        raise HTTPException(status_code=500, detail="Unable to save regex check") from exc
+
+    ACTIVE_REDACTION_CHECKS = redaction_checks
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/api/ui/checks")
+async def delete_ui_regex_check(request: Request):
+    global ACTIVE_REDACTION_CHECKS
+
+    check_ui_auth(request)
+    body = await read_request_body_limited(request, 16 * 1024)
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Check deletion must be valid JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400, detail="Check deletion must be a JSON object"
+        )
+
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="Check name must be non-empty")
+    name = name.strip()
+
+    config = read_ui_config()
+    checks = config.get("checks")
+    if checks is None:
+        checks = {}
+    elif not isinstance(checks, dict):
+        raise HTTPException(status_code=500, detail="Saved regex checks are invalid")
+    if name not in checks:
+        raise HTTPException(status_code=404, detail="Regex check was not found")
+
+    del checks[name]
+    config["checks"] = checks
+    try:
+        redaction_checks = compile_redaction_checks(config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        save_ui_config(config)
+    except (OSError, RuntimeError) as exc:
+        logging.exception("Unable to delete regex check")
+        raise HTTPException(
+            status_code=500, detail="Unable to delete regex check"
+        ) from exc
+
+    ACTIVE_REDACTION_CHECKS = redaction_checks
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/ui/labels")
+async def add_ui_gliner2_label(request: Request):
+    global ACTIVE_GLINER2_LABELS
+
+    check_ui_auth(request)
+    body = await read_request_body_limited(request, 16 * 1024)
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="GLiNER2 label must be valid JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400, detail="GLiNER2 label must be a JSON object"
+        )
+
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="Label name must be non-empty")
+    name = name.strip()
+
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        raise HTTPException(status_code=400, detail="Enabled must be a boolean")
+
+    config = read_ui_config()
+    labels = config.get("gliner2_labels")
+    if labels is None:
+        labels = {}
+    elif not isinstance(labels, dict):
+        raise HTTPException(status_code=500, detail="Saved GLiNER2 labels are invalid")
+    if name in labels:
+        raise HTTPException(
+            status_code=409, detail="A GLiNER2 label with that name already exists"
+        )
+
+    labels[name] = {"enabled": enabled}
+    config["gliner2_labels"] = labels
+    try:
+        active_labels = compile_gliner2_labels(config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        save_ui_config(config)
+    except (OSError, RuntimeError) as exc:
+        logging.exception("Unable to save GLiNER2 label")
+        raise HTTPException(
+            status_code=500, detail="Unable to save GLiNER2 label"
+        ) from exc
+
+    ACTIVE_GLINER2_LABELS = active_labels
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/api/ui/labels")
+async def delete_ui_gliner2_label(request: Request):
+    global ACTIVE_GLINER2_LABELS
+
+    check_ui_auth(request)
+    body = await read_request_body_limited(request, 16 * 1024)
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(
+            status_code=400, detail="GLiNER2 label deletion must be valid JSON"
+        )
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400, detail="GLiNER2 label deletion must be a JSON object"
+        )
+
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="Label name must be non-empty")
+    name = name.strip()
+
+    config = read_ui_config()
+    labels = config.get("gliner2_labels")
+    if labels is None:
+        labels = {}
+    elif not isinstance(labels, dict):
+        raise HTTPException(status_code=500, detail="Saved GLiNER2 labels are invalid")
+    if name not in labels:
+        raise HTTPException(status_code=404, detail="GLiNER2 label was not found")
+
+    del labels[name]
+    config["gliner2_labels"] = labels
+    try:
+        active_labels = compile_gliner2_labels(config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        save_ui_config(config)
+    except (OSError, RuntimeError) as exc:
+        logging.exception("Unable to delete GLiNER2 label")
+        raise HTTPException(
+            status_code=500, detail="Unable to delete GLiNER2 label"
+        ) from exc
+
+    ACTIVE_GLINER2_LABELS = active_labels
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/ui/check-models")
@@ -2063,7 +2593,7 @@ async def proxy_v1(
     if analyze_pii and body_bytes:
         try:
             payload = json.loads(body_bytes)
-            payload, inbound_counts = tokenize_json(payload, token_vault)
+            payload, inbound_counts = tokenize_chat_messages(payload, token_vault)
             outgoing_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise HTTPException(
