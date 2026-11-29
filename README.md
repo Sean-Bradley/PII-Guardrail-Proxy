@@ -1,8 +1,8 @@
 # PII Guardrail Proxy for vLLM + RAG System
 
 A FastAPI proxy for OpenAI-compatible vLLM APIs. It has a client-facing bearer token,
-a separate upstream bearer token, inbound/outbound PII redaction, metadata-only
-redaction audit logs, and SSE support for chat completions.
+a separate upstream bearer token, reversible request-scoped PII tokenization,
+metadata-only audit logs, and SSE support for chat completions.
 
 ## Files
 
@@ -47,8 +47,11 @@ On first startup, provide a strong `PROXY_API_KEY` in `data/ui-config.json` or k
 the existing environment variable as a migration fallback. After opening the console,
 save the Proxy API Key from Application settings to persist it in the JSON file.
 
-The console shows aggregate redaction counts from the audit log and provides controls
-for the upstream URL/key, client-facing Proxy API Key, and PII checks. Settings are persisted to `UI_CONFIG_FILE`,
+The console shows aggregate tokenization counts from the audit log and provides controls
+for the upstream URL/key, client-facing Proxy API Key, GLiNER2 labels, and regex PII
+checks. Enabled regex checks run first; GLiNER2 analyzes the resulting text as a
+second pass. Label settings include enabled state and priority.
+Settings are persisted to `UI_CONFIG_FILE`,
 which defaults to `./data/ui-config.json` relative to the process working directory.
 The file contains the upstream and proxy API keys, so keep it private. In Docker, mount
 `/app/data` to persist settings across container replacement, for example:
@@ -69,6 +72,38 @@ Saving settings applies the upstream URL and API keys immediately and persists t
 for future starts. PII check settings take effect immediately and persist for future
 starts. The API accepts a JSON object up to 256 KB.
 
+## Debug payload logging
+
+For temporary troubleshooting, manually add or edit either or both top-level
+booleans in `data/ui-config.json` (keep the rest of the configuration):
+
+```json
+{
+  "DEBUG_LOG_DOWNSTREAM_REQUESTS": true,
+  "DEBUG_LOG_CLIENT_RESPONSES": true
+}
+```
+
+Restart the proxy after editing. The first option prints the request body sent to
+the downstream LLM after tokenization. The second prints the response body sent to
+the client after token restoration; for streaming responses, it prints each outgoing
+SSE chunk. These options are intentionally omitted from the Operations UI and ignored
+when settings are saved there, so they can only be changed by manually editing the
+file.
+
+**Warning:** debug output can contain prompts, raw PII, and model responses. Protect
+stdout/container logs accordingly and turn both options off when troubleshooting is
+complete.
+
+## Tests
+
+The unit tests use Python's standard-library `unittest` runner and do not require a
+separate test dependency:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 ## Example request
 
 ```bash
@@ -86,32 +121,41 @@ curl http://localhost:8080/v1/chat/completions \
 
 ## Audit log
 
-Each redaction creates a JSONL record like:
+Each tokenization creates a JSONL record like:
 
 ```json
 {"timestamp":"2026-11-23T12:00:00+00:00","direction":"inbound","reason":"email","count":1}
 ```
 
-The matched text is never included. The log file is `/app/logs/redactions.jsonl`
+The matched text and generated token are never included. The log file is `/app/logs/redactions.jsonl`
 inside the container; mount `/app/logs` to persist it.
+
+**Reset Counters** starts a new statistics baseline without deleting prior audit
+records. The reset marker and subsequent tokenizations remain in the JSONL log.
 
 ## Important security and production notes
 
-1. **Detection is not perfect.** Enabled checks with a non-empty `regex` and
-   `action: "redact"` in `data/ui-config.json` are applied to text. Other actions such
-   as `mask` and `hash` are not currently implemented. Regex rules do not identify
-   every kind of PII or obfuscated text; test them against your data and consider
-   Microsoft Presidio plus suitable recognizers for a production deployment.
-2. **RAG must be covered.** This proxy redacts JSON request fields recursively, including
-   messages and tool payloads. If your RAG system retrieves documents outside this
-   request path (for example, a separate vector database or direct retrieval service),
-   put equivalent controls on that path too. Retrieved content returned by vLLM is
-   inspected on the way back.
-3. **Streaming behavior.** Text and reasoning deltas are held back by a rolling window to catch PII
-   split across SSE chunks. Tool-call arguments are buffered until the choice finishes.
-   This adds latency and can delay tool-call argument delivery. Tune
-   `STREAM_HOLD_BACK` after testing. Do not reduce it below the maximum length of
-   sensitive tokens you need to detect.
+1. **Detection is not perfect.** Enabled checks with a non-empty `regex` in
+   `data/ui-config.json` are applied to text. Detected values are replaced with
+   cryptographically random tokens and restored in the model response. Repeated
+   values share a token within one request, including the full message history the
+   client resends; each request gets a fresh token namespace. The token map exists
+   only while that request is being processed and is not persisted. Regex rules do
+   not identify every kind of PII or obfuscated text, and GLiNER2 may also miss PII.
+   Test both passes against your data and consider Microsoft Presidio plus suitable
+   recognizers for a production deployment. GLiNER2 runs after the regex checks;
+   when it reports overlapping spans, the highest-priority label determines the token.
+2. **PII analysis scope and RAG.** PII detection/tokenization is applied only to
+   `/v1/chat/completions`; other v1 routes such as `/v1/models` pass through unchanged.
+   Chat request JSON fields are inspected recursively, including messages and tool
+   payloads. If your RAG system retrieves documents outside this request path (for
+   example, a separate vector database or direct retrieval service), put equivalent
+   controls on that path too. Chat responses from vLLM have tokens restored on the way back.
+3. **Streaming behavior.** Text and reasoning deltas are held back by a rolling window
+   so tokens split across SSE chunks can be restored. Tool-call arguments are buffered
+   until the choice finishes. This adds latency and can delay tool-call argument
+   delivery. Tune `STREAM_HOLD_BACK` after testing; keep it larger than the longest
+   generated token.
 4. The proxy handles OpenAI-compatible JSON endpoints under `/v1/`. It does not proxy
    multipart uploads or arbitrary binary request bodies.
 5. Use TLS between the client and proxy, restrict network access, rotate both tokens,

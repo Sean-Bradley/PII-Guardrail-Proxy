@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -16,9 +17,14 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
+from tokenization import TokenVault
 
 load_dotenv()
 UI_CONFIG_FILE = Path(os.getenv("UI_CONFIG_FILE", "./data/ui-config.json"))
+DEBUG_OPTION_KEYS = (
+    "DEBUG_LOG_DOWNSTREAM_REQUESTS",
+    "DEBUG_LOG_CLIENT_RESPONSES",
+)
 
 
 def load_startup_ui_config() -> Dict[str, Any]:
@@ -36,14 +42,143 @@ def load_startup_ui_config() -> Dict[str, Any]:
 
 STARTUP_UI_CONFIG = load_startup_ui_config()
 
+
+def read_debug_option(name: str) -> bool:
+    value = STARTUP_UI_CONFIG.get(name, False)
+    if not isinstance(value, bool):
+        raise RuntimeError(f"{name} must be a boolean in ui-config.json")
+    return value
+
+
+DEBUG_LOG_DOWNSTREAM_REQUESTS = read_debug_option("DEBUG_LOG_DOWNSTREAM_REQUESTS")
+DEBUG_LOG_CLIENT_RESPONSES = read_debug_option("DEBUG_LOG_CLIENT_RESPONSES")
+
+os.environ["HF_HUB_OFFLINE"] = "1"
+from gliner2 import GLiNER2
+
+
+def tokenize_pii(
+    text: str,
+    model: Any,
+    labels: Dict[str, Dict[str, Any]],
+    token_vault: TokenVault,
+    threshold: float = 0.5,
+    counts: Counter | None = None,
+) -> str:
+    """
+    Detect and tokenize PII, safely handling overlapping spans.
+    Higher-priority labels win when detected spans overlap.
+    """
+
+    if not labels:
+        return text
+
+    result = model.extract_entities(
+        text,
+        labels,
+        threshold=threshold,
+        include_confidence=True,
+        include_spans=True,
+    )
+
+    entities = result.get("entities", {})
+    detections = []
+
+    # Collect valid detections.
+    for label, values in entities.items():
+        for entity in values:
+            start = entity["start"]
+            end = entity["end"]
+            confidence = entity.get("confidence", 1.0)
+
+            if confidence < threshold:
+                continue
+
+            if not (0 <= start < end <= len(text)):
+                continue
+
+            detections.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "label": label,
+                    "confidence": confidence,
+                }
+            )
+
+    if not detections:
+        return text
+
+    # Sort by start position, then end position.
+    detections.sort(key=lambda x: (x["start"], x["end"]))
+
+    # Group overlapping detections into clusters.
+    clusters = []
+    current_cluster = [detections[0]]
+    cluster_end = detections[0]["end"]
+
+    for detection in detections[1:]:
+        if detection["start"] < cluster_end:
+            current_cluster.append(detection)
+            cluster_end = max(cluster_end, detection["end"])
+        else:
+            clusters.append(current_cluster)
+            current_cluster = [detection]
+            cluster_end = detection["end"]
+
+    clusters.append(current_cluster)
+
+    # Transform each cluster once.
+    replacements = []
+
+    for cluster in clusters:
+
+        # Determine the full region covered by this cluster.
+        start = min(item["start"] for item in cluster)
+        end = max(item["end"] for item in cluster)
+
+        original = text[start:end]
+
+        # Choose the most appropriate label.
+        winner = max(
+            cluster,
+            key=lambda item: (
+                labels[item["label"]]["priority"],
+                item["confidence"],
+                item["end"] - item["start"],
+            ),
+        )
+
+        label = winner["label"]
+        replacement = token_vault.tokenize(original, label)
+
+        replacements.append((start, end, replacement))
+        if counts is not None:
+            counts[label] += 1
+
+    # Apply replacements from right to left.
+    transformed = text
+
+    for start, end, replacement in reversed(replacements):
+        transformed = transformed[:start] + replacement + transformed[end:]
+
+    return transformed
+
+
+MODEL_DIR = Path(__file__).parent / "models" / "gliner2"
+
+model = GLiNER2.from_pretrained(
+    str(MODEL_DIR),
+    map_location="cpu",
+    local_files_only=True,
+)
+
+
 # ---------------------------------------------------------------------------
 # Setup logs folder
 # ---------------------------------------------------------------------------
 
-AUDIT_LOG_FILE = os.getenv(
-    "AUDIT_LOG_FILE",
-    "/tmp/pii-guardrail-logs/redactions.jsonl"
-)
+AUDIT_LOG_FILE = os.getenv("AUDIT_LOG_FILE", "/logs/redactions.jsonl")
 
 # Ensure the log directory exists
 log_path = Path(AUDIT_LOG_FILE)
@@ -55,24 +190,32 @@ log_path.parent.mkdir(parents=True, exist_ok=True)
 configured_vllm_base_url = STARTUP_UI_CONFIG.get(
     "VLLM_BASE_URL", os.getenv("VLLM_BASE_URL", "http://localhost:8000/v1")
 )
-if not isinstance(configured_vllm_base_url, str) or not configured_vllm_base_url.strip():
-    raise RuntimeError("VLLM_BASE_URL must be a non-empty URL string in ui-config.json or the environment.")
+if (
+    not isinstance(configured_vllm_base_url, str)
+    or not configured_vllm_base_url.strip()
+):
+    raise RuntimeError(
+        "VLLM_BASE_URL must be a non-empty URL string in ui-config.json or the environment."
+    )
 VLLM_BASE_URL = configured_vllm_base_url.strip().rstrip("/")
 VLLM_API_KEY = STARTUP_UI_CONFIG.get("VLLM_API_KEY", os.getenv("VLLM_API_KEY", ""))
 if not isinstance(VLLM_API_KEY, str):
-    raise RuntimeError("VLLM_API_KEY must be a string in ui-config.json or the environment.")
-configured_proxy_api_key = STARTUP_UI_CONFIG.get("PROXY_API_KEY", os.getenv("PROXY_API_KEY", ""))
+    raise RuntimeError(
+        "VLLM_API_KEY must be a string in ui-config.json or the environment."
+    )
+configured_proxy_api_key = STARTUP_UI_CONFIG.get(
+    "PROXY_API_KEY", os.getenv("PROXY_API_KEY", "")
+)
 if not isinstance(configured_proxy_api_key, str):
-    raise RuntimeError("PROXY_API_KEY must be a string in ui-config.json or the environment.")
+    raise RuntimeError(
+        "PROXY_API_KEY must be a string in ui-config.json or the environment."
+    )
 PROXY_API_KEY = configured_proxy_api_key.strip()
 AUDIT_LOG_FILE = os.getenv("AUDIT_LOG_FILE", "/tmp/pii-guardrail-logs/redactions.jsonl")
 UPSTREAM_TIMEOUT = float(os.getenv("UPSTREAM_TIMEOUT", "300"))
 STREAM_HOLD_BACK = int(os.getenv("STREAM_HOLD_BACK", "512"))
 UI_ACCESS_KEY = os.getenv("UI_ACCESS_KEY", "")
 UI_SESSION_SECONDS = 12 * 60 * 60
-
-print(VLLM_BASE_URL)
-logging.info(VLLM_BASE_URL)
 
 startup_config = {
     "VLLM_BASE_URL": VLLM_BASE_URL,
@@ -82,13 +225,16 @@ startup_config = {
     "UPSTREAM_TIMEOUT": UPSTREAM_TIMEOUT,
     "STREAM_HOLD_BACK": STREAM_HOLD_BACK,
 }
-startup_config_hash = hashlib.sha256(
-    json.dumps(startup_config, sort_keys=True, separators=(",", ":")).encode("utf-8")
-).hexdigest()
-print(f"Startup configuration SHA-256: {startup_config_hash}")
+
+#startup_config_hash = hashlib.sha256(
+#    json.dumps(startup_config, sort_keys=True, separators=(",", ":")).encode("utf-8")
+#).hexdigest()
+#print(f"Startup configuration SHA-256: {startup_config_hash}")
 
 if not PROXY_API_KEY or PROXY_API_KEY == "change-me":
-    raise RuntimeError("Set a strong PROXY_API_KEY in ui-config.json or the environment.")
+    raise RuntimeError(
+        "Set a strong PROXY_API_KEY in ui-config.json or the environment."
+    )
 if not VLLM_API_KEY:
     raise RuntimeError("Set VLLM_API_KEY in ui-config.json or the environment.")
 
@@ -120,11 +266,39 @@ def audit_redactions(direction: str, counts: Counter) -> None:
             audit_logger.info(json.dumps(record, separators=(",", ":")))
 
 
+def audit_counter_reset() -> None:
+    handler = next(
+        (
+            configured_handler
+            for configured_handler in audit_logger.handlers
+            if isinstance(configured_handler, logging.FileHandler)
+        ),
+        None,
+    )
+    if handler is None:
+        raise RuntimeError("Audit log file handler is unavailable")
+
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "event": "counter_reset",
+    }
+    handler.acquire()
+    try:
+        with Path(AUDIT_LOG_FILE).open("a", encoding="utf-8") as audit_file:
+            audit_file.write(json.dumps(record, separators=(",", ":")) + "\n")
+            audit_file.flush()
+            os.fsync(audit_file.fileno())
+    finally:
+        handler.release()
+
+
 # ---------------------------------------------------------------------------
 # Configured PII recognizers. This is a practical baseline, not a guarantee
 # of detection.
 # ---------------------------------------------------------------------------
-def compile_redaction_checks(config: Dict[str, Any]) -> list[Tuple[str, str, re.Pattern[str]]]:
+def compile_redaction_checks(
+    config: Dict[str, Any],
+) -> list[Tuple[str, str, re.Pattern[str]]]:
     checks = config.get("checks")
     if not isinstance(checks, dict):
         return []
@@ -133,7 +307,7 @@ def compile_redaction_checks(config: Dict[str, Any]) -> list[Tuple[str, str, re.
     for key, settings in checks.items():
         if not isinstance(settings, dict):
             continue
-        if settings.get("enabled") is not True or str(settings.get("action", "")).lower() != "redact":
+        if settings.get("enabled") is not True:
             continue
 
         regex_value = settings.get("regex")
@@ -145,7 +319,11 @@ def compile_redaction_checks(config: Dict[str, Any]) -> list[Tuple[str, str, re.
             raise ValueError(f"Invalid regex for PII check '{key}'") from exc
 
         display_name = settings.get("display_name")
-        label = display_name.strip().upper() if isinstance(display_name, str) and display_name.strip() else str(key).upper()
+        label = (
+            display_name.strip().upper()
+            if isinstance(display_name, str) and display_name.strip()
+            else str(key).upper()
+        )
         compiled_checks.append((str(key), label, pattern))
 
     return compiled_checks
@@ -154,39 +332,100 @@ def compile_redaction_checks(config: Dict[str, Any]) -> list[Tuple[str, str, re.
 ACTIVE_REDACTION_CHECKS = compile_redaction_checks(STARTUP_UI_CONFIG)
 
 
-def redact_text(value: str) -> Tuple[str, Counter]:
+def compile_gliner2_labels(config: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    configured_labels = config.get("gliner2_labels", {})
+    if not isinstance(configured_labels, dict):
+        raise ValueError("gliner2_labels must be an object")
+
+    active_labels = {}
+    for label, settings in configured_labels.items():
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("GLiNER2 label names must be non-empty strings")
+        if not isinstance(settings, dict):
+            raise ValueError(f"GLiNER2 label '{label}' must be an object")
+
+        enabled = settings.get("enabled")
+        priority = settings.get("priority")
+        if not isinstance(enabled, bool):
+            raise ValueError(f"GLiNER2 label '{label}' enabled must be a boolean")
+        if not isinstance(priority, int) or isinstance(priority, bool):
+            raise ValueError(f"GLiNER2 label '{label}' priority must be an integer")
+        if enabled:
+            active_labels[label] = {
+                "enabled": True,
+                "priority": priority,
+            }
+
+    return active_labels
+
+
+ACTIVE_GLINER2_LABELS = compile_gliner2_labels(STARTUP_UI_CONFIG)
+
+def tokenize_text(value: str, token_vault: TokenVault) -> Tuple[str, Counter]:
     counts = Counter()
 
     for check_key, display_name, pattern in ACTIVE_REDACTION_CHECKS:
-        def sub(_match, reason=check_key):
+
+        def sub(match, reason=check_key, label=display_name):
             counts[reason] += 1
-            return f"[REDACTED:{display_name}]"
+            return token_vault.tokenize(match.group(0), label, reason=reason)
+
         value = pattern.sub(sub, value)
+
+    value = tokenize_pii(
+        value, model, ACTIVE_GLINER2_LABELS, token_vault, counts=counts
+    )
 
     return value, counts
 
 
-def redact_json(value: Any) -> Tuple[Any, Counter]:
-    """Recursively redact every string in a JSON-compatible object."""
+def tokenize_json(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
+    """Recursively tokenize every string in a JSON-compatible object."""
     total = Counter()
     if isinstance(value, str):
-        redacted, counts = redact_text(value)
+        tokenized, counts = tokenize_text(value, token_vault)
         total.update(counts)
-        return redacted, total
+        return tokenized, total
     if isinstance(value, list):
         output = []
         for item in value:
-            redacted, counts = redact_json(item)
-            output.append(redacted)
+            tokenized, counts = tokenize_json(item, token_vault)
+            output.append(tokenized)
             total.update(counts)
         return output, total
     if isinstance(value, dict):
         output = {}
         for key, item in value.items():
             # Keys are also user-controlled in tool/function payloads.
-            safe_key, key_counts = redact_text(str(key))
-            safe_value, value_counts = redact_json(item)
+            safe_key, key_counts = tokenize_text(str(key), token_vault)
+            safe_value, value_counts = tokenize_json(item, token_vault)
             output[safe_key] = safe_value
+            total.update(key_counts)
+            total.update(value_counts)
+        return output, total
+    return value, total
+
+
+def restore_json(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
+    """Recursively restore known tokens in a JSON-compatible object."""
+    total = Counter()
+    if isinstance(value, str):
+        restored, counts = token_vault.restore_text(value)
+        total.update(counts)
+        return restored, total
+    if isinstance(value, list):
+        output = []
+        for item in value:
+            restored, counts = restore_json(item, token_vault)
+            output.append(restored)
+            total.update(counts)
+        return output, total
+    if isinstance(value, dict):
+        output = {}
+        for key, item in value.items():
+            restored_key, key_counts = token_vault.restore_text(str(key))
+            restored_value, value_counts = restore_json(item, token_vault)
+            output[restored_key] = restored_value
             total.update(key_counts)
             total.update(value_counts)
         return output, total
@@ -205,19 +444,28 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 def check_proxy_auth(authorization: str | None) -> None:
     if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing or invalid bearer token",
-                            headers={"WWW-Authenticate": "Bearer"})
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or invalid bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     supplied = authorization.removeprefix("Bearer ").strip()
     if not secrets.compare_digest(supplied, PROXY_API_KEY):
-        raise HTTPException(status_code=401, detail="Missing or invalid bearer token",
-                            headers={"WWW-Authenticate": "Bearer"})
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or invalid bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 def make_ui_session(expires_at: int) -> str:
     message = f"ui-session:{expires_at}".encode("utf-8")
-    signature = hmac.new(UI_ACCESS_KEY.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    signature = hmac.new(
+        UI_ACCESS_KEY.encode("utf-8"), message, hashlib.sha256
+    ).hexdigest()
     return f"{expires_at}.{signature}"
 
 
@@ -247,9 +495,15 @@ def read_ui_config() -> Dict[str, Any]:
                 config = json.load(config_file)
         except (OSError, json.JSONDecodeError) as exc:
             logging.exception("Unable to read UI configuration")
-            raise HTTPException(status_code=500, detail="Saved UI configuration is invalid") from exc
+            raise HTTPException(
+                status_code=500, detail="Saved UI configuration is invalid"
+            ) from exc
         if not isinstance(config, dict):
-            raise HTTPException(status_code=500, detail="Saved UI configuration must be a JSON object")
+            raise HTTPException(
+                status_code=500, detail="Saved UI configuration must be a JSON object"
+            )
+    for key in DEBUG_OPTION_KEYS:
+        config.pop(key, None)
     config.setdefault("VLLM_BASE_URL", VLLM_BASE_URL)
     config.setdefault("VLLM_API_KEY", VLLM_API_KEY)
     config.setdefault("PROXY_API_KEY", PROXY_API_KEY)
@@ -261,6 +515,26 @@ def proxy_api_key_preview(api_key: str) -> str:
 
 
 def save_ui_config(config: Dict[str, Any]) -> None:
+    debug_options: Dict[str, bool] = {}
+    if UI_CONFIG_FILE.exists():
+        try:
+            with UI_CONFIG_FILE.open("r", encoding="utf-8") as config_file:
+                saved_config = json.load(config_file)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                "Unable to preserve manually configured debug options"
+            ) from exc
+        if not isinstance(saved_config, dict):
+            raise RuntimeError("Saved UI configuration must be a JSON object")
+        for key in DEBUG_OPTION_KEYS:
+            value = saved_config.get(key, False)
+            if not isinstance(value, bool):
+                raise RuntimeError(f"{key} must be a boolean in ui-config.json")
+            debug_options[key] = value
+    for key in DEBUG_OPTION_KEYS:
+        config.pop(key, None)
+    config.update(debug_options)
+
     UI_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
     temp_path = UI_CONFIG_FILE.with_name(
         f".{UI_CONFIG_FILE.name}.{secrets.token_hex(8)}.tmp"
@@ -275,9 +549,33 @@ def save_ui_config(config: Dict[str, Any]) -> None:
         temp_path.unlink(missing_ok=True)
 
 
+def debug_log_body(direction: str, body: bytes | str) -> None:
+    if isinstance(body, bytes):
+        text = body.decode("utf-8", errors="backslashreplace")
+    else:
+        text = body
+    print(
+        f"\n===== DEBUG {direction} =====\n{text}\n===== END DEBUG {direction} =====",
+        file=sys.stdout,
+        flush=True,
+    )
+
+
+def debug_log_downstream_request(body: bytes) -> None:
+    if DEBUG_LOG_DOWNSTREAM_REQUESTS:
+        debug_log_body("request sent to downstream LLM", body)
+
+
+def debug_log_client_response(body: bytes | str) -> None:
+    if DEBUG_LOG_CLIENT_RESPONSES:
+        debug_log_body("response sent to client", body)
+
+
 def validate_vllm_base_url(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise HTTPException(status_code=400, detail="VLLM_BASE_URL must be a non-empty URL")
+        raise HTTPException(
+            status_code=400, detail="VLLM_BASE_URL must be a non-empty URL"
+        )
     try:
         parsed_url = httpx.URL(value.strip())
     except httpx.InvalidURL as exc:
@@ -314,14 +612,22 @@ async def read_request_body_limited(request: Request, max_bytes: int) -> bytes:
 def upstream_headers(incoming_headers) -> Dict[str, str]:
     # Do not forward the client's Authorization header or hop-by-hop headers.
     excluded = {
-        "authorization", "host", "content-length", "connection",
-        "transfer-encoding", "keep-alive", "proxy-authenticate",
-        "proxy-authorization", "te", "trailers", "upgrade",
+        "authorization",
+        "host",
+        "content-length",
+        "connection",
+        "transfer-encoding",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "upgrade",
         "accept-encoding",
     }
     headers = {k: v for k, v in incoming_headers.items() if k.lower() not in excluded}
     headers["Authorization"] = f"Bearer {VLLM_API_KEY}"
-    headers["Accept-Encoding"] = "identity" 
+    headers["Accept-Encoding"] = "identity"
     return headers
 
 
@@ -460,6 +766,14 @@ UI_PAGE = r"""<!doctype html>
         .primary:hover { background: var(--green-dark); }
         .secondary { color: var(--ink); background: var(--surface); border: 1px solid var(--line); }
         .secondary:hover { border-color: var(--green); }
+        .floating-save-button {
+            position: fixed;
+            top: 84px;
+            right: clamp(16px, 5vw, 72px);
+            z-index: 20;
+            box-shadow: 0 8px 24px var(--panel-shadow);
+        }
+        .floating-save-button[hidden] { display: none; }
         .login-submit { width: 100%; margin-top: 14px; }
         .login-note { min-height: 20px; margin: 12px 0 0; color: var(--error); font-size: 13px; }
         .lock-aside { padding: 22px 0; border-top: 3px solid var(--orange); }
@@ -467,7 +781,9 @@ UI_PAGE = r"""<!doctype html>
         .lock-aside p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.6; }
         .hidden { display: none !important; }
         .dashboard-head { display: flex; justify-content: space-between; align-items: end; gap: 20px; margin-bottom: 28px; }
-        .head-actions { display: flex; gap: 8px; }
+        .head-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+        .reset-counters-status { color: var(--muted); font-size: 12px; }
+        .reset-counters-status[data-state="error"] { color: var(--error); }
         .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 30px; }
         .stat { min-height: 122px; padding: 19px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
         .stat-label { color: var(--muted); font-size: 13px; }
@@ -504,6 +820,7 @@ UI_PAGE = r"""<!doctype html>
         .key-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
         .section { padding: 22px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
         .section-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 14px; }
+        .panel-toggle { min-height: 34px; padding: 0 12px; font-size: 12px; white-space: nowrap; }
         h2 { margin: 0; font-size: 17px; }
         .section-note { margin: 0; color: var(--muted); font-size: 12px; }
         .pii-list { display: grid; gap: 10px; }
@@ -563,6 +880,7 @@ UI_PAGE = r"""<!doctype html>
             </label>
         </div>
     </header>
+    <button id="floating-save-button" class="primary floating-save-button" type="button" aria-keyshortcuts="Control+S Meta+S" hidden>Save Settings</button>
     <main>
         <section id="login-view" class="lock-layout" aria-labelledby="login-title">
             <div>
@@ -587,15 +905,17 @@ UI_PAGE = r"""<!doctype html>
                 <div>
                     <div class="eyebrow">Proxy overview</div>
                     <h1 id="dashboard-title">Operations</h1>
-                    <p class="subhead">Redaction activity and persisted application settings.</p>
+                    <p class="subhead">Tokenization activity and persisted application settings.</p>
                 </div>
                 <div class="head-actions">
                     <button id="refresh-button" class="secondary" type="button">Refresh</button>
+                    <button id="reset-counters-button" class="secondary" type="button">Reset</button>
+                    <span id="reset-counters-status" class="reset-counters-status" role="status" aria-live="polite"></span>
                     <button id="logout-button" class="secondary" type="button">Lock console</button>
                 </div>
             </div>
             <div class="stats" aria-label="Redaction totals">
-                <div class="stat"><span class="stat-label">Total redactions</span><strong id="total-stat" class="stat-value">0</strong></div>
+                <div class="stat"><span class="stat-label">Total tokenizations</span><strong id="total-stat" class="stat-value">0</strong></div>
                 <div class="stat"><span class="stat-label">Inbound</span><strong id="inbound-stat" class="stat-value">0</strong></div>
                 <div class="stat"><span class="stat-label">Outbound</span><strong id="outbound-stat" class="stat-value">0</strong></div>
             </div>
@@ -604,36 +924,39 @@ UI_PAGE = r"""<!doctype html>
                     <section class="section" aria-labelledby="settings-title">
                         <div class="section-head">
                             <h2 id="settings-title">Application settings</h2>
+                            <button class="secondary panel-toggle" type="button" aria-controls="application-settings-content" aria-expanded="false" aria-label="Expand Application settings" data-panel-title="Application settings">Expand</button>
                         </div>
-                        <div class="settings-group">
-                            <h3 class="settings-group-title">Upstream connection</h3>
-                            <div class="connection-fields">
-                                <div class="setting-field">
-                                    <label for="vllm-base-url">vLLM Base URL</label>
-                                    <div class="connection-url-row">
-                                        <input id="vllm-base-url" type="url" autocomplete="url" required>
-                                        <button id="check-models-button" class="secondary" type="button">Check Models</button>
+                        <div id="application-settings-content" hidden>
+                            <div class="settings-group">
+                                <h3 class="settings-group-title">Upstream connection</h3>
+                                <div class="connection-fields">
+                                    <div class="setting-field">
+                                        <label for="vllm-base-url">vLLM Base URL</label>
+                                        <div class="connection-url-row">
+                                            <input id="vllm-base-url" type="url" autocomplete="url" required>
+                                            <button id="check-models-button" class="secondary" type="button">Check Models</button>
+                                        </div>
+                                        <p id="models-check-status" class="models-check-status" role="status" aria-live="polite"><span id="models-check-message"></span><span id="models-check-dots" class="progress-dots" hidden aria-hidden="true"><i></i><i></i><i></i></span></p>
                                     </div>
-                                    <p id="models-check-status" class="models-check-status" role="status" aria-live="polite"><span id="models-check-message"></span><span id="models-check-dots" class="progress-dots" hidden aria-hidden="true"><i></i><i></i><i></i></span></p>
-                                </div>
-                                <div class="setting-field">
-                                    <label for="vllm-api-key">vLLM API Key</label>
-                                    <input id="vllm-api-key" type="password" autocomplete="new-password" required>
+                                    <div class="setting-field">
+                                        <label for="vllm-api-key">vLLM API Key</label>
+                                        <input id="vllm-api-key" type="password" autocomplete="new-password" required>
+                                    </div>
                                 </div>
                             </div>
-                        </div>
-                        <div class="settings-group">
-                            <h3 class="settings-group-title">Proxy authentication</h3>
-                            <div class="connection-fields">
-                                <div class="setting-field">
-                                    <span class="stat-label">Proxy URL</span>
-                                    <code id="proxy-url" class="proxy-url-value"></code>
-                                </div>
-                                <div class="setting-field">
-                                    <span class="stat-label">Proxy API Key</span>
-                                    <div class="proxy-key-row">
-                                        <code id="proxy-api-key-preview" class="proxy-key-preview">Loading...</code>
-                                        <button id="generate-proxy-key" class="secondary" type="button">Generate new key</button>
+                            <div class="settings-group">
+                                <h3 class="settings-group-title">Proxy authentication</h3>
+                                <div class="connection-fields">
+                                    <div class="setting-field">
+                                        <span class="stat-label">Proxy URL</span>
+                                        <code id="proxy-url" class="proxy-url-value"></code>
+                                    </div>
+                                    <div class="setting-field">
+                                        <span class="stat-label">Proxy API Key</span>
+                                        <div class="proxy-key-row">
+                                            <code id="proxy-api-key-preview" class="proxy-key-preview">Loading...</code>
+                                            <button id="generate-proxy-key" class="secondary" type="button">Generate new key</button>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
@@ -642,17 +965,33 @@ UI_PAGE = r"""<!doctype html>
                     <section class="section" aria-labelledby="checks-title">
                         <div class="section-head">
                             <h2 id="checks-title">PII Checks</h2>
+                            <button class="secondary panel-toggle" type="button" aria-controls="pii-checks-content" aria-expanded="false" aria-label="Expand PII Checks" data-panel-title="PII Checks">Expand</button>
                         </div>
-                        <div id="pii-settings" class="pii-list" aria-label="PII detection settings"></div>
-                        <div class="save-row">
-                            <span id="config-note" class="save-note" role="status" aria-live="polite">Application and check settings are saved together.</span>
-                            <button id="save-button" class="primary" type="button">Save Settings</button>
+                        <div id="pii-checks-content" hidden>
+                            <p class="section-note">Enabled regex checks run first; GLiNER2 analyzes the remaining text.</p>
+                            <div id="pii-settings" class="pii-list" aria-label="PII detection settings"></div>
+                            <div class="save-row">
+                                <span id="config-note" class="save-note" role="status" aria-live="polite">GLiNER2 labels and regex checks are saved together.</span>
+                            </div>
+                        </div>
+                    </section>
+                    <section class="section" aria-labelledby="gliner2-labels-title">
+                        <div class="section-head">
+                            <h2 id="gliner2-labels-title">GLiNER2 Labels</h2>
+                            <button class="secondary panel-toggle" type="button" aria-controls="gliner2-label-content" aria-expanded="false" aria-label="Expand GLiNER2 Labels" data-panel-title="GLiNER2 Labels">Expand</button>
+                        </div>
+                        <div id="gliner2-label-content" hidden>
+                            <p class="section-note">Second-pass detection. Higher-priority labels win when spans overlap.</p>
+                            <div id="gliner2-label-settings" class="pii-list" aria-label="GLiNER2 label settings"></div>
+                            <div class="save-row">
+                                <span id="label-config-note" class="save-note" role="status" aria-live="polite">GLiNER2 labels and regex checks are saved together.</span>
+                            </div>
                         </div>
                     </section>
                 </div>
                 <section class="section" aria-labelledby="reasons-title">
                     <div class="section-head">
-                        <h2 id="reasons-title">Redactions by type</h2>
+                        <h2 id="reasons-title">Tokenizations by type</h2>
                     </div>
                     <ul id="reason-list" class="reason-list"></ul>
                     <div class="latest">
@@ -681,8 +1020,14 @@ UI_PAGE = r"""<!doctype html>
         const loginView = document.querySelector("#login-view");
         const dashboard = document.querySelector("#dashboard");
         const loginNote = document.querySelector("#login-note");
+        const resetCountersButton = document.querySelector("#reset-counters-button");
+        const resetCountersStatus = document.querySelector("#reset-counters-status");
         const settingsContainer = document.querySelector("#pii-settings");
+        const labelSettingsContainer = document.querySelector("#gliner2-label-settings");
         const configNote = document.querySelector("#config-note");
+        const labelConfigNote = document.querySelector("#label-config-note");
+        const floatingSaveButton = document.querySelector("#floating-save-button");
+        const configNotes = [configNote, labelConfigNote];
         const themeToggle = document.querySelector("#theme-toggle");
         const modelsCheckStatus = document.querySelector("#models-check-status");
         const modelsCheckMessage = document.querySelector("#models-check-message");
@@ -697,6 +1042,44 @@ UI_PAGE = r"""<!doctype html>
         const proxyKeyDialogNote = document.querySelector("#proxy-key-dialog-note");
         let loadedConfig = {};
         let pendingProxyApiKey = "";
+        let settingsRevision = 0;
+
+        function setConfigNote(message) {
+            for (const note of configNotes) note.textContent = message;
+        }
+
+        function markSettingsDirty() {
+            settingsRevision += 1;
+            floatingSaveButton.hidden = false;
+            setConfigNote("");
+        }
+
+        for (const container of [settingsContainer, labelSettingsContainer]) {
+            container.addEventListener("input", (event) => {
+                if (event.target.matches("input:not([type=checkbox]), textarea")) {
+                    markSettingsDirty();
+                }
+            });
+            container.addEventListener("change", (event) => {
+                if (event.target.matches("select, input[type=checkbox]")) {
+                    markSettingsDirty();
+                }
+            });
+        }
+
+        for (const toggle of document.querySelectorAll(".panel-toggle")) {
+            const panel = document.getElementById(toggle.getAttribute("aria-controls"));
+            toggle.addEventListener("click", () => {
+                const expanded = toggle.getAttribute("aria-expanded") !== "true";
+                panel.hidden = !expanded;
+                toggle.setAttribute("aria-expanded", String(expanded));
+                toggle.textContent = expanded ? "Collapse" : "Expand";
+                toggle.setAttribute(
+                    "aria-label",
+                    `${expanded ? "Collapse" : "Expand"} ${toggle.dataset.panelTitle}`
+                );
+            });
+        }
 
         themeToggle.checked = document.documentElement.dataset.theme === "dark";
         themeToggle.addEventListener("change", () => {
@@ -792,33 +1175,6 @@ UI_PAGE = r"""<!doctype html>
 
                 const fields = document.createElement("div");
                 fields.className = "pii-fields";
-                const action = document.createElement("select");
-                action.dataset.setting = "action";
-                const actionValue = typeof entry.action === "string"
-                    ? entry.action.toLowerCase()
-                    : "redact";
-                const actions = [
-                    ["redact", "Redact"],
-                    ["mask", "Mask"],
-                    ["hash", "Hash"]
-                ];
-                for (const [value, label] of actions) {
-                    const option = document.createElement("option");
-                    option.value = value;
-                    option.textContent = label;
-                    action.append(option);
-                }
-                if (!actions.some(([value]) => value === actionValue) && typeof entry.action === "string") {
-                    const option = document.createElement("option");
-                    option.value = entry.action;
-                    option.textContent = "Existing: " + entry.action;
-                    action.append(option);
-                }
-                action.value = actions.some(([value]) => value === actionValue)
-                    ? actionValue
-                    : (typeof entry.action === "string" ? entry.action : "redact");
-                appendSettingField(fields, "Action", action, "action-" + renderedCount);
-
                 const regex = document.createElement("textarea");
                 regex.rows = 3;
                 regex.spellcheck = false;
@@ -863,6 +1219,95 @@ UI_PAGE = r"""<!doctype html>
             }
         }
 
+        function renderGliner2Labels(config) {
+            labelSettingsContainer.replaceChildren();
+            const labels = config.gliner2_labels && typeof config.gliner2_labels === "object"
+                && !Array.isArray(config.gliner2_labels)
+                ? config.gliner2_labels
+                : {};
+            let renderedCount = 0;
+
+            for (const [key, entry] of Object.entries(labels)) {
+                if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+                renderedCount += 1;
+                const row = document.createElement("article");
+                row.className = "pii-row";
+                row.dataset.configKey = key;
+
+                const header = document.createElement("div");
+                header.className = "pii-row-head";
+                const title = document.createElement("div");
+                title.className = "pii-title";
+                const heading = document.createElement("h3");
+                heading.textContent = key;
+                title.append(heading);
+
+                const enabledLabel = document.createElement("label");
+                enabledLabel.className = "enabled-toggle";
+                const enabled = document.createElement("input");
+                enabled.type = "checkbox";
+                enabled.checked = entry.enabled === true;
+                enabled.dataset.setting = "enabled";
+                enabledLabel.append(enabled, document.createTextNode("Enabled"));
+                header.append(title, enabledLabel);
+
+                const fields = document.createElement("div");
+                fields.className = "pii-fields";
+                const priority = document.createElement("input");
+                priority.type = "number";
+                priority.step = "1";
+                priority.value = Number.isInteger(entry.priority) ? String(entry.priority) : "50";
+                priority.dataset.setting = "priority";
+                appendSettingField(fields, "Priority", priority, "gliner2-priority-" + renderedCount);
+
+                row.append(header, fields);
+                labelSettingsContainer.append(row);
+            }
+
+            if (!renderedCount) {
+                const empty = document.createElement("p");
+                empty.className = "empty-settings";
+                empty.textContent = "No GLiNER2 labels are configured.";
+                labelSettingsContainer.append(empty);
+            }
+        }
+
+        function renderStats(stats) {
+            document.querySelector("#total-stat").textContent = stats.redactions.toLocaleString();
+            document.querySelector("#inbound-stat").textContent = stats.inbound.toLocaleString();
+            document.querySelector("#outbound-stat").textContent = stats.outbound.toLocaleString();
+            const reasonList = document.querySelector("#reason-list");
+            reasonList.replaceChildren();
+            const entries = Object.entries(stats.reasons).sort((a, b) => b[1] - a[1]);
+            if (!entries.length) {
+                const item = document.createElement("li");
+                item.textContent = "No tokenizations recorded";
+                reasonList.append(item);
+            }
+            for (const [reason, count] of entries) {
+                const item = document.createElement("li");
+                const name = document.createElement("span");
+                const value = document.createElement("span");
+                name.textContent = reason.replaceAll("_", " ");
+                value.className = "reason-count";
+                value.textContent = count.toLocaleString();
+                item.append(name, value);
+                reasonList.append(item);
+            }
+            const latest = document.querySelector("#latest-stat");
+            if (stats.latest) {
+                latest.dateTime = stats.latest;
+                latest.textContent = new Date(stats.latest).toLocaleString();
+            } else {
+                latest.removeAttribute("datetime");
+                latest.textContent = "No activity recorded";
+            }
+        }
+
+        async function refreshStats() {
+            renderStats(await requestJson("/api/ui/stats"));
+        }
+
         async function showDashboard() {
             try {
                 const [config, stats] = await Promise.all([
@@ -871,44 +1316,17 @@ UI_PAGE = r"""<!doctype html>
                 ]);
                 loadedConfig = config;
                 renderSettings(loadedConfig);
+                renderGliner2Labels(loadedConfig);
                 document.querySelector("#vllm-base-url").value = config.VLLM_BASE_URL || "";
                 document.querySelector("#vllm-api-key").value = config.VLLM_API_KEY || "";
                 document.querySelector("#proxy-api-key-preview").textContent = config.PROXY_API_KEY_PREVIEW || "Not configured";
-                document.querySelector("#total-stat").textContent = stats.redactions.toLocaleString();
-                document.querySelector("#inbound-stat").textContent = stats.inbound.toLocaleString();
-                document.querySelector("#outbound-stat").textContent = stats.outbound.toLocaleString();
-                const reasonList = document.querySelector("#reason-list");
-                reasonList.replaceChildren();
-                const entries = Object.entries(stats.reasons).sort((a, b) => b[1] - a[1]);
-                if (!entries.length) {
-                    const item = document.createElement("li");
-                    item.textContent = "No redactions recorded";
-                    reasonList.append(item);
-                }
-                for (const [reason, count] of entries) {
-                    const item = document.createElement("li");
-                    const name = document.createElement("span");
-                    const value = document.createElement("span");
-                    name.textContent = reason.replaceAll("_", " ");
-                    value.className = "reason-count";
-                    value.textContent = count.toLocaleString();
-                    item.append(name, value);
-                    reasonList.append(item);
-                }
-                const latest = document.querySelector("#latest-stat");
-                if (stats.latest) {
-                    latest.dateTime = stats.latest;
-                    latest.textContent = new Date(stats.latest).toLocaleString();
-                } else {
-                    latest.removeAttribute("datetime");
-                    latest.textContent = "No activity recorded";
-                }
+                renderStats(stats);
                 loginView.classList.add("hidden");
                 dashboard.classList.remove("hidden");
             } catch (error) {
                 if (error.message === "UI authentication required") showLogin("Your session expired. Enter the key again.");
                 else if (error.message === "UI_ACCESS_KEY is not configured") showLogin("Set UI_ACCESS_KEY in the process environment to enable console access.");
-                else configNote.textContent = error.message;
+                else setConfigNote(error.message);
             }
         }
 
@@ -929,12 +1347,19 @@ UI_PAGE = r"""<!doctype html>
             }
         });
 
-        document.querySelector("#save-button").addEventListener("click", async () => {
-            configNote.textContent = "";
+        async function saveSettings() {
+            if (floatingSaveButton.hidden || floatingSaveButton.disabled) return;
+            const saveRevision = settingsRevision;
+            floatingSaveButton.disabled = true;
+            setConfigNote("");
             try {
                 const config = structuredClone(loadedConfig);
                 if (!config.checks || typeof config.checks !== "object" || Array.isArray(config.checks)) {
                     throw new Error("Configuration is missing a checks object.");
+                }
+                if (!config.gliner2_labels || typeof config.gliner2_labels !== "object"
+                    || Array.isArray(config.gliner2_labels)) {
+                    config.gliner2_labels = {};
                 }
                 const baseUrlValue = normalizeVllmBaseUrl(document.querySelector("#vllm-base-url").value);
                 const apiKeyValue = document.querySelector("#vllm-api-key").value.trim();
@@ -945,18 +1370,42 @@ UI_PAGE = r"""<!doctype html>
                     const entry = config.checks[row.dataset.configKey];
                     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
                     entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
-                    entry.action = row.querySelector('[data-setting="action"]').value;
                     const regexValue = row.querySelector('[data-setting="regex"]').value;
                     entry.regex = regexValue === "" ? null : regexValue;
+                }
+                for (const row of labelSettingsContainer.querySelectorAll(".pii-row")) {
+                    const entry = config.gliner2_labels[row.dataset.configKey];
+                    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+                    const priorityInput = row.querySelector('[data-setting="priority"]');
+                    if (!priorityInput.value || !Number.isInteger(priorityInput.valueAsNumber)) {
+                        throw new Error(`Priority for "${row.dataset.configKey}" must be an integer.`);
+                    }
+                    entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
+                    entry.priority = priorityInput.valueAsNumber;
                 }
                 await requestJson("/api/ui/config", {
                     method: "PUT",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify(config)
                 });
-                configNote.textContent = "Settings saved.";
+                if (settingsRevision === saveRevision) {
+                    floatingSaveButton.hidden = true;
+                    setConfigNote("Settings saved.");
+                } else {
+                    setConfigNote("Saved. Newer changes remain unsaved.");
+                }
             } catch (error) {
-                configNote.textContent = error instanceof SyntaxError ? "Invalid JSON: " + error.message : error.message;
+                setConfigNote(error instanceof SyntaxError ? "Invalid JSON: " + error.message : error.message);
+            } finally {
+                floatingSaveButton.disabled = false;
+            }
+        }
+
+        floatingSaveButton.addEventListener("click", saveSettings);
+        document.addEventListener("keydown", (event) => {
+            if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+                event.preventDefault();
+                void saveSettings();
             }
         });
 
@@ -964,7 +1413,6 @@ UI_PAGE = r"""<!doctype html>
             const button = event.currentTarget;
             const baseUrlInput = document.querySelector("#vllm-base-url");
             const apiKeyInput = document.querySelector("#vllm-api-key");
-            const saveSettingsButton = document.querySelector("#save-button");
             const apiKey = apiKeyInput.value.trim();
             modelsCheckStatus.dataset.state = "";
             modelsCheckMessage.textContent = "";
@@ -972,7 +1420,7 @@ UI_PAGE = r"""<!doctype html>
             button.disabled = true;
             baseUrlInput.disabled = true;
             apiKeyInput.disabled = true;
-            saveSettingsButton.disabled = true;
+            floatingSaveButton.disabled = true;
             try {
                 const baseUrl = normalizeVllmBaseUrl(baseUrlInput.value);
                 if (!apiKey) throw new Error("vLLM API Key cannot be empty.");
@@ -998,7 +1446,7 @@ UI_PAGE = r"""<!doctype html>
                 button.disabled = false;
                 baseUrlInput.disabled = false;
                 apiKeyInput.disabled = false;
-                saveSettingsButton.disabled = false;
+                floatingSaveButton.disabled = false;
             }
         });
 
@@ -1011,7 +1459,7 @@ UI_PAGE = r"""<!doctype html>
                 proxyKeyDialogNote.removeAttribute("data-error");
                 proxyKeyDialog.showModal();
             } catch {
-                configNote.textContent = "Secure key generation is unavailable in this browser.";
+                setConfigNote("Secure key generation is unavailable in this browser.");
             }
         });
 
@@ -1053,7 +1501,7 @@ UI_PAGE = r"""<!doctype html>
                 });
                 document.querySelector("#proxy-api-key-preview").textContent = result.PROXY_API_KEY_PREVIEW;
                 loadedConfig.PROXY_API_KEY_PREVIEW = result.PROXY_API_KEY_PREVIEW;
-                configNote.textContent = "New Proxy API Key saved. Update clients to use it.";
+                setConfigNote("New Proxy API Key saved. Update clients to use it.");
                 proxyKeyDialog.close();
             } catch (error) {
                 proxyKeyDialogNote.textContent = error.message;
@@ -1064,6 +1512,22 @@ UI_PAGE = r"""<!doctype html>
         });
 
         document.querySelector("#refresh-button").addEventListener("click", showDashboard);
+        resetCountersButton.addEventListener("click", async () => {
+            if (!window.confirm("This will reset all counters. Are you sure?")) return;
+
+            resetCountersButton.disabled = true;
+            resetCountersStatus.textContent = "";
+            resetCountersStatus.dataset.state = "";
+            try {
+                await requestJson("/api/ui/stats/reset", { method: "POST" });
+                await refreshStats();
+            } catch (error) {
+                resetCountersStatus.dataset.state = "error";
+                resetCountersStatus.textContent = error.message;
+            } finally {
+                resetCountersButton.disabled = false;
+            }
+        });
         document.querySelector("#logout-button").addEventListener("click", async () => {
             await requestJson("/ui/logout", { method: "POST" });
             showLogin();
@@ -1119,7 +1583,9 @@ async def ui_logout():
 async def get_ui_config(request: Request):
     check_ui_auth(request)
     config = read_ui_config()
-    config["PROXY_API_KEY_PREVIEW"] = proxy_api_key_preview(config.pop("PROXY_API_KEY", ""))
+    config["PROXY_API_KEY_PREVIEW"] = proxy_api_key_preview(
+        config.pop("PROXY_API_KEY", "")
+    )
     return JSONResponse(config, headers={"Cache-Control": "no-store"})
 
 
@@ -1132,14 +1598,20 @@ async def check_vllm_models(request: Request):
     try:
         payload = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        raise HTTPException(status_code=400, detail="Model check request must be valid JSON")
+        raise HTTPException(
+            status_code=400, detail="Model check request must be valid JSON"
+        )
     if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Model check request must be a JSON object")
+        raise HTTPException(
+            status_code=400, detail="Model check request must be a JSON object"
+        )
 
     base_url = validate_vllm_base_url(payload.get("VLLM_BASE_URL"))
     api_key = payload.get("VLLM_API_KEY")
     if not isinstance(api_key, str) or not api_key.strip():
-        raise HTTPException(status_code=400, detail="VLLM_API_KEY must be a non-empty string")
+        raise HTTPException(
+            status_code=400, detail="VLLM_API_KEY must be a non-empty string"
+        )
     api_key = api_key.strip()
 
     timeout = httpx.Timeout(UPSTREAM_TIMEOUT, connect=15.0)
@@ -1147,7 +1619,10 @@ async def check_vllm_models(request: Request):
         async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.get(
                 f"{base_url}/models",
-                headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Accept": "application/json",
+                },
             )
     except httpx.TimeoutException as exc:
         raise HTTPException(
@@ -1155,7 +1630,9 @@ async def check_vllm_models(request: Request):
             detail="Model check timed out. The endpoint worker may still be initializing; try again.",
         ) from exc
     except httpx.RequestError as exc:
-        raise HTTPException(status_code=502, detail=f"Could not reach models endpoint: {exc}") from exc
+        raise HTTPException(
+            status_code=502, detail=f"Could not reach models endpoint: {exc}"
+        ) from exc
 
     if response.status_code != 200:
         reason = response.reason_phrase or "Upstream error"
@@ -1166,14 +1643,25 @@ async def check_vllm_models(request: Request):
     try:
         model_payload = response.json()
     except ValueError as exc:
-        raise HTTPException(status_code=502, detail="Models endpoint returned invalid JSON") from exc
+        raise HTTPException(
+            status_code=502, detail="Models endpoint returned invalid JSON"
+        ) from exc
     model_data = model_payload.get("data") if isinstance(model_payload, dict) else None
-    model_ids = [
-        model["id"] for model in model_data
-        if isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"].strip()
-    ] if isinstance(model_data, list) else []
+    model_ids = (
+        [
+            model["id"]
+            for model in model_data
+            if isinstance(model, dict)
+            and isinstance(model.get("id"), str)
+            and model["id"].strip()
+        ]
+        if isinstance(model_data, list)
+        else []
+    )
     if not model_ids:
-        raise HTTPException(status_code=502, detail="Models endpoint returned no model entries")
+        raise HTTPException(
+            status_code=502, detail="Models endpoint returned no model entries"
+        )
 
     config = read_ui_config()
     config["VLLM_BASE_URL"] = base_url
@@ -1189,7 +1677,7 @@ async def check_vllm_models(request: Request):
 
 @app.put("/api/ui/config")
 async def put_ui_config(request: Request):
-    global VLLM_BASE_URL, VLLM_API_KEY, ACTIVE_REDACTION_CHECKS
+    global VLLM_BASE_URL, VLLM_API_KEY, ACTIVE_REDACTION_CHECKS, ACTIVE_GLINER2_LABELS
 
     check_ui_auth(request)
     body = await read_request_body_limited(request, 256 * 1024)
@@ -1198,15 +1686,21 @@ async def put_ui_config(request: Request):
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise HTTPException(status_code=400, detail="Configuration must be valid JSON")
     if not isinstance(config, dict):
-        raise HTTPException(status_code=400, detail="Configuration must be a JSON object")
+        raise HTTPException(
+            status_code=400, detail="Configuration must be a JSON object"
+        )
     if not isinstance(config.get("checks"), dict):
-        raise HTTPException(status_code=400, detail="Configuration must include a checks object")
+        raise HTTPException(
+            status_code=400, detail="Configuration must include a checks object"
+        )
 
     base_url = config.get("VLLM_BASE_URL")
     api_key = config.get("VLLM_API_KEY")
     base_url = validate_vllm_base_url(base_url)
     if not isinstance(api_key, str) or not api_key.strip():
-        raise HTTPException(status_code=400, detail="VLLM_API_KEY must be a non-empty string")
+        raise HTTPException(
+            status_code=400, detail="VLLM_API_KEY must be a non-empty string"
+        )
 
     api_key = api_key.strip()
     config.pop("PROXY_API_KEY", None)
@@ -1216,12 +1710,14 @@ async def put_ui_config(request: Request):
     config["PROXY_API_KEY"] = PROXY_API_KEY
     try:
         redaction_checks = compile_redaction_checks(config)
+        gliner2_labels = compile_gliner2_labels(config)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     save_ui_config(config)
     VLLM_BASE_URL = base_url
     VLLM_API_KEY = api_key
     ACTIVE_REDACTION_CHECKS = redaction_checks
+    ACTIVE_GLINER2_LABELS = gliner2_labels
     return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
 
@@ -1236,10 +1732,18 @@ async def put_ui_proxy_key(request: Request):
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise HTTPException(status_code=400, detail="Proxy key must be valid JSON")
     if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Proxy key request must be a JSON object")
+        raise HTTPException(
+            status_code=400, detail="Proxy key request must be a JSON object"
+        )
     proxy_api_key = payload.get("PROXY_API_KEY")
-    if not isinstance(proxy_api_key, str) or re.fullmatch(r"[0-9a-f]{64}", proxy_api_key) is None:
-        raise HTTPException(status_code=400, detail="PROXY_API_KEY must be 64 lowercase hexadecimal characters")
+    if (
+        not isinstance(proxy_api_key, str)
+        or re.fullmatch(r"[0-9a-f]{64}", proxy_api_key) is None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="PROXY_API_KEY must be 64 lowercase hexadecimal characters",
+        )
 
     config = read_ui_config()
     config["PROXY_API_KEY"] = proxy_api_key
@@ -1262,6 +1766,11 @@ async def get_ui_stats(request: Request):
             for line in audit_file:
                 try:
                     record = json.loads(line)
+                    if record.get("event") == "counter_reset":
+                        totals.clear()
+                        reasons.clear()
+                        latest = None
+                        continue
                     count = int(record.get("count", 0))
                     totals[record.get("direction", "unknown")] += count
                     reasons[record.get("reason", "unknown")] += count
@@ -1282,6 +1791,19 @@ async def get_ui_stats(request: Request):
     )
 
 
+@app.post("/api/ui/stats/reset")
+async def reset_ui_stats(request: Request):
+    check_ui_auth(request)
+    try:
+        audit_counter_reset()
+    except (OSError, RuntimeError) as exc:
+        logging.exception("Unable to reset redaction counters")
+        raise HTTPException(
+            status_code=500, detail="Unable to reset redaction counters"
+        ) from exc
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -1292,18 +1814,18 @@ async def health():
 # ---------------------------------------------------------------------------
 def sse_encode(event: dict) -> bytes:
     return (
-        "data: "
-        + json.dumps(event, ensure_ascii=False, separators=(",", ":"))
-        + "\n\n"
+        "data: " + json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n\n"
     ).encode("utf-8")
 
 
-async def stream_chat_completion(upstream: httpx.Response):
+async def stream_chat_completion(
+    upstream: httpx.Response, token_vault: TokenVault
+):
     """
-    Redact text incrementally while preserving OpenAI-style SSE chunks.
+    Restore tokens incrementally while preserving OpenAI-style SSE chunks.
 
-    Text is held back so a PII value split across upstream chunks can be
-    detected. Tool arguments are buffered per choice/tool and redacted as a
+    Text is held back so a token split across upstream chunks can be
+    restored. Tool arguments are buffered per choice/tool and restored as a
     complete string before being emitted. Pending data is flushed on [DONE]
     and also if the upstream connection closes without [DONE].
     """
@@ -1317,35 +1839,44 @@ async def stream_chat_completion(upstream: httpx.Response):
     def make_chunk(choice_index: int, delta: dict) -> dict:
         chunk = dict(metadata)
         chunk.setdefault("object", "chat.completion.chunk")
-        chunk["choices"] = [{
-            "index": choice_index,
-            "delta": delta,
-            "finish_reason": None,
-        }]
+        chunk["choices"] = [
+            {
+                "index": choice_index,
+                "delta": delta,
+                "finish_reason": None,
+            }
+        ]
         return chunk
 
     async def flush_choice(choice_index: int):
         # Emit buffered text for this choice.
         for (idx, field), tail in list(pending_text.items()):
             if idx == choice_index and tail:
-                safe, counts = redact_text(tail)
+                safe, counts = token_vault.restore_text(tail)
                 stream_counts.update(counts)
                 pending_text[(idx, field)] = ""
                 if safe:
                     yield sse_encode(make_chunk(idx, {field: safe}))
 
-        # Emit complete, redacted tool arguments before the finish_reason chunk.
+        # Emit complete, restored tool arguments before the finish_reason chunk.
         for (idx, tool_index), arguments in list(pending_tool_args.items()):
             if idx == choice_index and arguments:
-                safe, counts = redact_text(arguments)
+                safe, counts = token_vault.restore_text(arguments)
                 stream_counts.update(counts)
                 pending_tool_args[(idx, tool_index)] = ""
-                yield sse_encode(make_chunk(idx, {
-                    "tool_calls": [{
-                        "index": tool_index,
-                        "function": {"arguments": safe},
-                    }]
-                }))
+                yield sse_encode(
+                    make_chunk(
+                        idx,
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": tool_index,
+                                    "function": {"arguments": safe},
+                                }
+                            ]
+                        },
+                    )
+                )
 
     async def flush_all():
         choice_indexes = sorted(
@@ -1361,9 +1892,7 @@ async def stream_chat_completion(upstream: httpx.Response):
 
         lines = raw_event.splitlines()
         data_lines = [
-            line[5:].lstrip(b" ")
-            for line in lines
-            if line.startswith(b"data:")
+            line[5:].lstrip(b" ") for line in lines if line.startswith(b"data:")
         ]
 
         if not data_lines:
@@ -1384,8 +1913,7 @@ async def stream_chat_completion(upstream: httpx.Response):
         try:
             event = json.loads(data)
         except json.JSONDecodeError:
-            # Do not pass unparseable upstream data without inspection.
-            safe, counts = redact_text(data)
+            safe, counts = token_vault.restore_text(data)
             stream_counts.update(counts)
             yield (
                 b"data: "
@@ -1395,17 +1923,13 @@ async def stream_chat_completion(upstream: httpx.Response):
             return
 
         if not isinstance(event, dict):
-            safe, counts = redact_json(event)
+            safe, counts = restore_json(event, token_vault)
             stream_counts.update(counts)
             yield sse_encode({"data": safe})
             return
 
         # Retain standard chunk metadata for any final synthetic deltas.
-        metadata = {
-            key: value
-            for key, value in event.items()
-            if key != "choices"
-        }
+        metadata = {key: value for key, value in event.items() if key != "choices"}
         metadata.setdefault("object", "chat.completion.chunk")
 
         choices = event.get("choices") or []
@@ -1437,7 +1961,7 @@ async def stream_chat_completion(upstream: httpx.Response):
                         cutoff = boundary + 1 if boundary >= 0 else 0
 
                     stable, tail = combined[:cutoff], combined[cutoff:]
-                    safe, counts = redact_text(stable)
+                    safe, counts = token_vault.restore_text(stable)
                     stream_counts.update(counts)
                     pending_text[key] = tail
 
@@ -1471,10 +1995,8 @@ async def stream_chat_completion(upstream: httpx.Response):
                             tool_copy.pop("function", None)
 
                     # Keep identity/metadata chunks, but don't send an
-                    # arguments-only fragment before it has been redacted.
-                    meaningful = any(
-                        key != "index" for key in tool_copy
-                    )
+                    # arguments-only fragment before its tokens are restored.
+                    meaningful = any(key != "index" for key in tool_copy)
                     if meaningful:
                         visible_tool_calls.append(tool_copy)
 
@@ -1488,8 +2010,9 @@ async def stream_chat_completion(upstream: httpx.Response):
                 async for output in flush_choice(choice_index):
                     yield output
 
-        # Forward the upstream event, with text fragments replaced by their
-        # redacted stable portions and tool arguments withheld until complete.
+        event, counts = restore_json(event, token_vault)
+        stream_counts.update(counts)
+        # Forward the event with restored stable text and buffered tool arguments.
         yield sse_encode(event)
 
     async for chunk in upstream.aiter_bytes():
@@ -1515,47 +2038,40 @@ async def stream_chat_completion(upstream: httpx.Response):
 # OpenAI-compatible proxy route
 # ---------------------------------------------------------------------------
 
+
 def redact_upstream_url_for_logging(url: httpx.URL) -> str:
     has_query = bool(url.query)
-    safe_url = url.copy_with(
-        username="",
-        password="",
-        query=b"",
-        fragment=""
-    )
+    safe_url = url.copy_with(username="", password="", query=b"", fragment="")
     safe_url_text = str(safe_url).removesuffix("#").removesuffix("?")
     return f"{safe_url_text}?[redacted]" if has_query else safe_url_text
 
 
-@app.api_route(
-    "/v1/{api_path:path}",
-    methods=["GET", "POST", "PUT", "PATCH", "DELETE"]
-)
+@app.api_route("/v1/{api_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 async def proxy_v1(
-    api_path: str,
-    request: Request,
-    authorization: str | None = Header(default=None)
+    api_path: str, request: Request, authorization: str | None = Header(default=None)
 ):
     check_proxy_auth(authorization)
 
+    analyze_pii = (
+        request.method == "POST" and api_path.rstrip("/") == "chat/completions"
+    )
+    token_vault = TokenVault()
     body_bytes = await request.body()
     outgoing_body = body_bytes
     inbound_counts = Counter()
 
-    if body_bytes:
+    if analyze_pii and body_bytes:
         try:
             payload = json.loads(body_bytes)
-            payload, inbound_counts = redact_json(payload)
-            outgoing_body = json.dumps(
-                payload, ensure_ascii=False
-            ).encode("utf-8")
+            payload, inbound_counts = tokenize_json(payload, token_vault)
+            outgoing_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise HTTPException(
-                status_code=400,
-                detail="Request body must be valid JSON"
+                status_code=400, detail="Request body must be valid JSON"
             )
 
-    audit_redactions("inbound", inbound_counts)
+    if analyze_pii:
+        audit_redactions("inbound", inbound_counts)
 
     target_url = f"{VLLM_BASE_URL}/{api_path}"
     if request.url.query:
@@ -1578,21 +2094,15 @@ async def proxy_v1(
     try:
         # Build the request without sending it yet.
         upstream_request = client.build_request(
-            request.method,
-            target_url,
-            headers=headers,
-            content=outgoing_body
+            request.method, target_url, headers=headers, content=outgoing_body
         )
-        upstream_url_for_log = redact_upstream_url_for_logging(
-            upstream_request.url
-        )
+        upstream_url_for_log = redact_upstream_url_for_logging(upstream_request.url)
+        if analyze_pii:
+            debug_log_downstream_request(outgoing_body)
 
         # CRITICAL: stream=True prevents httpx from buffering the
         # complete response before returning it.
-        upstream = await client.send(
-            upstream_request,
-            stream=is_stream
-        )
+        upstream = await client.send(upstream_request, stream=is_stream)
 
         logging.info(
             "Upstream response: method=%s url=%s status=%s streaming=%s content_type=%s",
@@ -1600,68 +2110,104 @@ async def proxy_v1(
             upstream_url_for_log,
             upstream.status_code,
             is_stream,
-            upstream.headers.get("content-type", "")
+            upstream.headers.get("content-type", ""),
         )
 
         # Handle upstream errors, including errors that might contain PII.
         if upstream.status_code >= 400:
             error_body = await upstream.aread()
+            error_headers = client_response_headers(upstream.headers)
             await upstream.aclose()
             await client.aclose()
 
+            if not analyze_pii:
+                return Response(
+                    content=error_body,
+                    status_code=upstream.status_code,
+                    headers=error_headers,
+                )
+
             try:
                 error_payload = json.loads(error_body)
-                safe_payload, counts = redact_json(error_payload)
+                safe_payload, counts = restore_json(error_payload, token_vault)
                 audit_redactions("outbound", counts)
 
-                return JSONResponse(
-                    status_code=upstream.status_code,
-                    content=safe_payload
+                client_response = JSONResponse(
+                    status_code=upstream.status_code, content=safe_payload
                 )
+                debug_log_client_response(client_response.body)
+                return client_response
             except Exception:
                 # Unknown error payload; don't corrupt bytes by decoding+replace.
                 # Return raw bytes as text/plain only if it decodes cleanly; otherwise return bytes.
                 try:
                     text = error_body.decode("utf-8")  # no replace
-                    safe_text, counts = redact_text(text)
+                    safe_text, counts = token_vault.restore_text(text)
                     audit_redactions("outbound", counts)
-                    return Response(
+                    client_response = Response(
                         content=safe_text,
                         status_code=upstream.status_code,
                         media_type="text/plain",
                     )
+                    debug_log_client_response(client_response.body)
+                    return client_response
                 except UnicodeDecodeError:
-                    return Response(
+                    client_response = Response(
                         content=error_body,
                         status_code=upstream.status_code,
                         media_type="application/octet-stream",
                     )
+                    debug_log_client_response(client_response.body)
+                    return client_response
 
         # Handle SSE streaming.
-        if (
-            is_stream
-            and "text/event-stream" in upstream.headers.get(
-                "content-type", ""
-            )
+        if is_stream and "text/event-stream" in upstream.headers.get(
+            "content-type", ""
         ):
+
+            if not analyze_pii:
+
+                async def passthrough_generator():
+                    try:
+                        async for chunk in upstream.aiter_bytes():
+                            yield chunk
+                    finally:
+                        await upstream.aclose()
+                        await client.aclose()
+
+                return StreamingResponse(
+                    passthrough_generator(),
+                    status_code=upstream.status_code,
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "X-Accel-Buffering": "no",
+                        "Connection": "keep-alive",
+                    },
+                )
 
             async def event_generator():
                 try:
-                    async for item in stream_chat_completion(upstream):
+                    async for item in stream_chat_completion(upstream, token_vault):
+                        debug_log_client_response(item)
                         yield item
                 except httpx.TimeoutException:
                     logging.exception("Upstream timed out during SSE streaming")
-                    yield (
+                    error_event = (
                         b'data: {"error":{"message":"Upstream timed out during streaming",'
                         b'"type":"proxy_stream_timeout"}}\\n\\n'
                     )
+                    debug_log_client_response(error_event)
+                    yield error_event
                 except Exception:
                     logging.exception("Error while processing SSE stream")
                     # Do not forward uninspected upstream content.
-                    yield (
+                    error_event = (
                         b'data: {"error":{"message":"Proxy failed while processing the stream",'
                         b'"type":"proxy_stream_error"}}\\n\\n'
                     )
+                    debug_log_client_response(error_event)
+                    yield error_event
                 finally:
                     await upstream.aclose()
                     await client.aclose()
@@ -1673,53 +2219,78 @@ async def proxy_v1(
                 headers={
                     "Cache-Control": "no-cache",
                     "X-Accel-Buffering": "no",
-                    "Connection": "keep-alive"
-                }
+                    "Connection": "keep-alive",
+                },
             )
 
         # If the upstream didn't return SSE, read its normal response.
         response_body = await upstream.aread()
         response_status = upstream.status_code
-        response_content_type = upstream.headers.get(
-            "content-type", "application/json"
-        )
+        response_content_type = upstream.headers.get("content-type", "application/json")
         response_headers = client_response_headers(upstream.headers)
 
         await upstream.aclose()
         await client.aclose()
 
-        try:
-            response_payload = json.loads(response_body)
-            safe_payload, counts = redact_json(response_payload)
-            audit_redactions("outbound", counts)
-
-            return JSONResponse(
+        if not analyze_pii:
+            return Response(
+                content=response_body,
                 status_code=response_status,
-                content=safe_payload,
-                headers=response_headers
+                headers=response_headers,
             )
 
-        except Exception:
-            # Not JSON. Do NOT decode bytes with errors="replace" (it corrupts compressed/binary payloads).
-            # Return raw bytes and keep headers minimal/safe.
-            return Response(
+        try:
+            response_payload = json.loads(response_body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if response_content_type.startswith(("text/", "application/json")):
+                try:
+                    response_text = response_body.decode("utf-8")
+                except UnicodeDecodeError:
+                    client_response = Response(
+                        content=response_body,
+                        status_code=response_status,
+                        media_type=response_content_type,
+                        headers=response_headers,
+                    )
+                    debug_log_client_response(client_response.body)
+                    return client_response
+                restored_text, counts = token_vault.restore_text(response_text)
+                audit_redactions("outbound", counts)
+                client_response = Response(
+                    content=restored_text,
+                    status_code=response_status,
+                    media_type=response_content_type,
+                    headers=response_headers,
+                )
+                debug_log_client_response(client_response.body)
+                return client_response
+            client_response = Response(
                 content=response_body,
                 status_code=response_status,
                 media_type=response_content_type,
                 headers=response_headers,
             )
+            debug_log_client_response(client_response.body)
+            return client_response
+
+        safe_payload, counts = restore_json(response_payload, token_vault)
+        audit_redactions("outbound", counts)
+        client_response = JSONResponse(
+            status_code=response_status,
+            content=safe_payload,
+            headers=response_headers,
+        )
+        debug_log_client_response(client_response.body)
+        return client_response
 
     except httpx.TimeoutException:
         await client.aclose()
         logging.error(
             "Upstream request timed out: method=%s url=%s",
             request.method,
-            upstream_url_for_log
+            upstream_url_for_log,
         )
-        raise HTTPException(
-            status_code=504,
-            detail="Upstream model server timed out"
-        )
+        raise HTTPException(status_code=504, detail="Upstream model server timed out")
 
     except httpx.RequestError as exc:
         await client.aclose()
@@ -1728,10 +2299,9 @@ async def proxy_v1(
             "Upstream request failed: method=%s url=%s error=%s",
             request.method,
             upstream_url_for_log,
-            type(exc).__name__
+            type(exc).__name__,
         )
 
         raise HTTPException(
-            status_code=502,
-            detail="Unable to reach upstream model server"
+            status_code=502, detail="Unable to reach upstream model server"
         )

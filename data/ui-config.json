@@ -1,10 +1,183 @@
 {
+  "gliner2_labels": {
+    "person": {
+      "priority": 80,
+      "enabled": true
+    },
+    "full_name": {
+      "priority": 90,
+      "enabled": true
+    },
+    "first_name": {
+      "priority": 70,
+      "enabled": true
+    },
+    "middle_name": {
+      "priority": 70,
+      "enabled": true
+    },
+    "last_name": {
+      "priority": 70,
+      "enabled": true
+    },
+    "date_of_birth": {
+      "priority": 100,
+      "enabled": true
+    },
+    "email": {
+      "priority": 100,
+      "enabled": true
+    },
+    "phone_number": {
+      "priority": 100,
+      "enabled": true
+    },
+    "address": {
+      "priority": 100,
+      "enabled": true
+    },
+    "street_address": {
+      "priority": 100,
+      "enabled": true
+    },
+    "city": {
+      "priority": 100,
+      "enabled": true
+    },
+    "state_or_region": {
+      "priority": 100,
+      "enabled": true
+    },
+    "postal_code": {
+      "priority": 100,
+      "enabled": true
+    },
+    "country": {
+      "priority": 100,
+      "enabled": true
+    },
+    "government_id": {
+      "priority": 100,
+      "enabled": true
+    },
+    "national_id_number": {
+      "priority": 100,
+      "enabled": true
+    },
+    "passport_number": {
+      "priority": 100,
+      "enabled": true
+    },
+    "drivers_license_number": {
+      "priority": 100,
+      "enabled": true
+    },
+    "license_number": {
+      "priority": 100,
+      "enabled": true
+    },
+    "tax_id": {
+      "priority": 100,
+      "enabled": true
+    },
+    "tax_number": {
+      "priority": 100,
+      "enabled": true
+    },
+    "bank_account": {
+      "priority": 100,
+      "enabled": true
+    },
+    "account_number": {
+      "priority": 100,
+      "enabled": true
+    },
+    "routing_number": {
+      "priority": 100,
+      "enabled": true
+    },
+    "iban": {
+      "priority": 100,
+      "enabled": false
+    },
+    "payment_card": {
+      "priority": 100,
+      "enabled": false
+    },
+    "card_number": {
+      "priority": 100,
+      "enabled": false
+    },
+    "card_expiry": {
+      "priority": 100,
+      "enabled": false
+    },
+    "card_cvv": {
+      "priority": 100,
+      "enabled": false
+    },
+    "username": {
+      "priority": 100,
+      "enabled": false
+    },
+    "ip_address": {
+      "priority": 100,
+      "enabled": false
+    },
+    "account_id": {
+      "priority": 100,
+      "enabled": false
+    },
+    "sensitive_account_id": {
+      "priority": 100,
+      "enabled": false
+    },
+    "password": {
+      "priority": 100,
+      "enabled": false
+    },
+    "secret": {
+      "priority": 100,
+      "enabled": false
+    },
+    "api_key": {
+      "priority": 100,
+      "enabled": false
+    },
+    "access_token": {
+      "priority": 100,
+      "enabled": false
+    },
+    "recovery_code": {
+      "priority": 100,
+      "enabled": false
+    },
+    "sensitive_date": {
+      "priority": 100,
+      "enabled": false
+    },
+    "document_date": {
+      "priority": 100,
+      "enabled": false
+    },
+    "expiration_date": {
+      "priority": 100,
+      "enabled": false
+    },
+    "transaction_date": {
+      "priority": 100,
+      "enabled": false
+    },
+    "url": {
+      "priority": 100,
+      "enabled": true
+    }
+  },
   "checks": {
     "email": {
       "display_name": "Email",
-      "enabled": true,
-      "action": "redact",
-      "regex": "\\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}\\b",
+      "enabled": false,
+      "regex": "\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b",
       "regulatory_frameworks": [
         "gdpr",
         "ccpa"
@@ -12,8 +185,7 @@
     },
     "credit_card_pan": {
       "display_name": "Credit Card",
-      "enabled": true,
-      "action": "redact",
+      "enabled": false,
       "regex": "\\b(?:\\d[ -]*){15}\\d\\b",
       "regulatory_frameworks": [
         "gdpr",
@@ -23,8 +195,7 @@
     },
     "phone_number": {
       "display_name": "Phone",
-      "enabled": true,
-      "action": "redact",
+      "enabled": false,
       "regex": "(?<!\\w)(?:\\+\\d{1,3}[ .-]?)?(?:\\(?\\d{2,5}\\)?[ .-]?)\\d{3,4}[ .-]?\\d{3,4}(?!\\w)",
       "regulatory_frameworks": [
         "gdpr",
@@ -33,8 +204,7 @@
     },
     "ssn": {
       "display_name": "SSN",
-      "enabled": true,
-      "action": "redact",
+      "enabled": false,
       "regex": "\\b(?!000|666|9\\d{2})\\d{3}-(?!00)\\d{2}-(?!0000)\\d{4}\\b",
       "regulatory_frameworks": [
         "gdpr",
@@ -43,8 +213,7 @@
     },
     "ip_address": {
       "display_name": "IP Address",
-      "enabled": true,
-      "action": "redact",
+      "enabled": false,
       "regex": "\\b(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\b",
       "regulatory_frameworks": [
         "gdpr",
@@ -53,8 +222,7 @@
     },
     "medical_record_number": {
       "display_name": "Medical Record Number",
-      "enabled": true,
-      "action": "redact",
+      "enabled": false,
       "regex": "(?i)\\b(?:MRN|Medical\\s*Record(?:\\s*(?:No|Number|#))?|Patient\\s*ID|Hospital\\s*(?:No|Number|#)|Chart\\s*(?:No|Number|#))[\\s:#-]*([A-Z]{0,3}\\d{5,10}[A-Z0-9]?)\\b",
       "regulatory_frameworks": [
         "gdpr",
@@ -65,7 +233,6 @@
     "medical_diagnosis": {
       "display_name": "Medical Diagnosis",
       "enabled": false,
-      "action": "redact",
       "regex": null,
       "regulatory_frameworks": [
         "gdpr",
@@ -75,8 +242,7 @@
     },
     "date_of_birth": {
       "display_name": "DOB",
-      "enabled": true,
-      "action": "redact",
+      "enabled": false,
       "regex": "\\b(?:0?[1-9]|[12]\\d|3[01])[/-](?:0?[1-9]|1[0-2])[/-](?:19|20)\\d{2}\\b",
       "regulatory_frameworks": [
         "gdpr",
@@ -86,8 +252,7 @@
     },
     "cvv": {
       "display_name": "CCV",
-      "enabled": true,
-      "action": "redact",
+      "enabled": false,
       "regex": "(?i)\\b(?:CVV|CVC|CVV2|CVC2|security code)\\s*[:#-]?\\s*\\d{3,4}\\b",
       "regulatory_frameworks": [
         "gdpr",
@@ -97,5 +262,7 @@
   },
   "VLLM_BASE_URL": "",
   "VLLM_API_KEY": "",
-  "PROXY_API_KEY": ""
+  "PROXY_API_KEY": "",
+  "DEBUG_LOG_DOWNSTREAM_REQUESTS": false,
+  "DEBUG_LOG_CLIENT_RESPONSES": false
 }
