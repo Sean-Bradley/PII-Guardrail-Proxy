@@ -15,7 +15,13 @@ from typing import Any, Dict, Tuple
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    StreamingResponse,
+    Response,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from tokenization import TokenVault
 
@@ -137,11 +143,9 @@ def tokenize_pii(
 
     clusters.append(current_cluster)
 
-    # Transform each cluster once.
-    replacements = []
+    detected_values = {}
 
     for cluster in clusters:
-
         # Determine the full region covered by this cluster.
         start = min(item["start"] for item in cluster)
         end = max(item["end"] for item in cluster)
@@ -159,25 +163,30 @@ def tokenize_pii(
 
         label = winner["label"]
         replacement = token_vault.tokenize(original, label)
+        detected_values.setdefault(original, (label, replacement))
 
-        replacements.append((start, end, replacement))
+    alternatives = []
+    for original in sorted(detected_values, key=len, reverse=True):
+        prefix = r"(?<!\w)" if re.match(r"\w", original[0]) else ""
+        suffix = r"(?!\w)" if re.match(r"\w", original[-1]) else ""
+        alternatives.append(f"{prefix}{re.escape(original)}{suffix}")
+
+    detected_pattern = re.compile("|".join(alternatives))
+
+    def replace_detected(match: re.Match[str]) -> str:
+        label, replacement = detected_values[match.group(0)]
         if counts is not None:
             counts[label] += 1
+        return replacement
 
-    # Apply replacements from right to left.
-    transformed = text
-
-    for start, end, replacement in reversed(replacements):
-        transformed = transformed[:start] + replacement + transformed[end:]
-
-    return transformed
+    return detected_pattern.sub(replace_detected, text)
 
 
 MODEL_DIR = Path(__file__).parent / "models" / "gliner2"
 
 model = GLiNER2.from_pretrained(
     str(MODEL_DIR),
-    #map_location="cpu",
+    # map_location="cpu",
     local_files_only=True,
 )
 
@@ -224,10 +233,10 @@ startup_config = {
     "STREAM_HOLD_BACK": STREAM_HOLD_BACK,
 }
 
-#startup_config_hash = hashlib.sha256(
+# startup_config_hash = hashlib.sha256(
 #    json.dumps(startup_config, sort_keys=True, separators=(",", ":")).encode("utf-8")
-#).hexdigest()
-#print(f"Startup configuration SHA-256: {startup_config_hash}")
+# ).hexdigest()
+# print(f"Startup configuration SHA-256: {startup_config_hash}")
 
 if not PROXY_API_KEY or PROXY_API_KEY == "change-me":
     raise RuntimeError(
@@ -349,14 +358,42 @@ def compile_gliner2_labels(config: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
 
 ACTIVE_GLINER2_LABELS = compile_gliner2_labels(STARTUP_UI_CONFIG)
 
-def tokenize_text(value: str, token_vault: TokenVault) -> Tuple[str, Counter]:
+
+ATTACHMENT_FILENAME_PATTERN = re.compile(
+    (
+        r"\[([^\[\]\r\n]+\."
+        r"(?:docx?|pdf|txt|rtf|odt|xlsx?|pptx?|csv|md|json|xml|html?|png|jpe?g|gif|webp|zip))\]"
+    ),
+    re.IGNORECASE,
+)
+
+
+def tokenize_text(
+    value: str,
+    token_vault: TokenVault,
+    redaction_checks: list[Tuple[str, re.Pattern[str]]] | None = None,
+    gliner2_labels: Dict[str, Dict[str, Any]] | None = None,
+) -> Tuple[str, Counter]:
     counts = Counter()
 
+    def replace_attachment_filename(match: re.Match[str]) -> str:
+        counts["attachment_filename"] += 1
+        return token_vault.tokenize(
+            match.group(1), "attachment_filename", reason="attachment_filename"
+        )
+
+    value = ATTACHMENT_FILENAME_PATTERN.sub(replace_attachment_filename, value)
+
     value = tokenize_pii(
-        value, model, ACTIVE_GLINER2_LABELS, token_vault, counts=counts
+        value,
+        model,
+        ACTIVE_GLINER2_LABELS if gliner2_labels is None else gliner2_labels,
+        token_vault,
+        counts=counts,
     )
 
-    for check_key, pattern in ACTIVE_REDACTION_CHECKS:
+    checks = ACTIVE_REDACTION_CHECKS if redaction_checks is None else redaction_checks
+    for check_key, pattern in checks:
 
         def sub(match, reason=check_key, label=check_key.upper()):
             counts[reason] += 1
@@ -384,6 +421,17 @@ def tokenize_content(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]
     if isinstance(value, dict):
         output = {}
         for key, item in value.items():
+            if (
+                isinstance(key, str)
+                and key.casefold() == "filename"
+                and isinstance(item, str)
+                and item
+            ):
+                output[key] = token_vault.tokenize(
+                    item, "attachment_filename", reason="attachment_filename"
+                )
+                total["attachment_filename"] += 1
+                continue
             safe_value, value_counts = tokenize_content(item, token_vault)
             output[key] = safe_value
             total.update(value_counts)
@@ -394,26 +442,46 @@ def tokenize_content(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]
 def tokenize_chat_messages(
     payload: Any, token_vault: TokenVault
 ) -> Tuple[Any, Counter]:
-    """Tokenize only content values in the chat-completions messages array."""
-    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+    """Tokenize message content and documentContext JSON values."""
+    if not isinstance(payload, dict):
+        return payload, Counter()
+    messages = payload.get("messages")
+    has_messages = isinstance(messages, list)
+    has_document_context = "documentContext" in payload
+    if not has_messages and not has_document_context:
         return payload, Counter()
 
     tokenized_payload = dict(payload)
-    tokenized_messages = []
     total = Counter()
-    for message in payload["messages"]:
-        if not isinstance(message, dict) or "content" not in message:
-            tokenized_messages.append(message)
-            continue
 
-        tokenized_message = dict(message)
-        tokenized_message["content"], counts = tokenize_content(
-            message["content"], token_vault
+    if has_messages:
+        tokenized_messages = []
+        for message in messages:
+            if not isinstance(message, dict):
+                tokenized_messages.append(message)
+                continue
+
+            tokenized_message = dict(message)
+            if "content" in message:
+                tokenized_message["content"], counts = tokenize_content(
+                    message["content"], token_vault
+                )
+                total.update(counts)
+            if "documentContext" in message:
+                tokenized_message["documentContext"], counts = tokenize_content(
+                    message["documentContext"], token_vault
+                )
+                total.update(counts)
+            tokenized_messages.append(tokenized_message)
+
+        tokenized_payload["messages"] = tokenized_messages
+
+    if has_document_context:
+        tokenized_payload["documentContext"], counts = tokenize_content(
+            payload["documentContext"], token_vault
         )
-        tokenized_messages.append(tokenized_message)
         total.update(counts)
 
-    tokenized_payload["messages"] = tokenized_messages
     return tokenized_payload, total
 
 
@@ -796,6 +864,12 @@ UI_PAGE = r"""<!doctype html>
         .stat-label { color: var(--muted); font-size: 13px; }
         .stat-value { display: block; margin-top: 12px; font-size: 31px; font-weight: 750; letter-spacing: 0; }
         .content-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(230px, .6fr); gap: 16px; }
+        .tokenization-test { margin-top: 16px; }
+        .tokenization-test-fields { display: grid; gap: 14px; }
+        .tokenization-test textarea { min-height: 120px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; line-height: 1.5; }
+        .tokenization-test textarea[readonly] { color: var(--muted); }
+        .tokenization-test-status { min-height: 18px; margin: 8px 0 0; color: var(--muted); font-size: 12px; }
+        .tokenization-test-status[data-state="error"] { color: var(--error); }
         .settings-stack { display: grid; align-content: start; gap: 16px; }
         .connection-fields { display: grid; gap: 14px; max-width: 640px; }
         .connection-fields input { min-height: 41px; font-size: 13px; }
@@ -981,9 +1055,6 @@ UI_PAGE = r"""<!doctype html>
                                 <button id="add-gliner2-label-button" class="secondary" type="button"><span aria-hidden="true">+</span> Add Label</button>
                             </div>
                             <div id="gliner2-label-settings" class="pii-list" aria-label="GLiNER2 label settings"></div>
-                            <div class="save-row">
-                                <span id="label-config-note" class="save-note" role="status" aria-live="polite">GLiNER2 labels and regex checks are saved together.</span>
-                            </div>
                         </div>
                     </section>
                     <section class="section" aria-labelledby="checks-title">
@@ -997,10 +1068,24 @@ UI_PAGE = r"""<!doctype html>
                                 <button id="add-regex-check-button" class="secondary" type="button"><span aria-hidden="true">+</span> Add check</button>
                             </div>
                             <div id="pii-settings" class="pii-list" aria-label="PII detection settings"></div>
-                            <div class="save-row">
-                                <span id="config-note" class="save-note" role="status" aria-live="polite">GLiNER2 labels and regex checks are saved together.</span>
+                        </div>
+                    </section>
+                    <section class="section tokenization-test" aria-labelledby="tokenization-test-title">
+                        <div class="section-head">
+                            <h2 id="tokenization-test-title">Tokenization Test</h2>
+                            <p class="section-note">Runs local detection with the current settings; no messages sent across network.</p>
+                        </div>
+                        <div class="tokenization-test-fields">
+                            <div class="setting-field">
+                                <label for="tokenization-test-input">Sample text</label>
+                                <textarea id="tokenization-test-input" rows="8" placeholder="Paste sample text to check your detection settings."></textarea>
+                            </div>
+                            <div class="setting-field">
+                                <label for="tokenization-test-output">Tokenized output</label>
+                                <textarea id="tokenization-test-output" rows="10" readonly aria-live="polite" placeholder="Tokenized text will appear here when the sample loses focus."></textarea>
                             </div>
                         </div>
+                        <p id="tokenization-test-status" class="tokenization-test-status" role="status" aria-live="polite"></p>
                     </section>
                 </div>
                 <section class="section" aria-labelledby="reasons-title">
@@ -1013,7 +1098,7 @@ UI_PAGE = r"""<!doctype html>
                         <time id="latest-stat">No activity recorded</time>
                     </div>
                 </section>
-            </div>
+            </div>            
         </section>
         <dialog id="proxy-key-dialog" class="key-dialog" aria-labelledby="proxy-key-dialog-title" aria-describedby="proxy-key-dialog-description">
             <h2 id="proxy-key-dialog-title">New Proxy API Key</h2>
@@ -1080,6 +1165,9 @@ UI_PAGE = r"""<!doctype html>
         const modelsCheckStatus = document.querySelector("#models-check-status");
         const modelsCheckMessage = document.querySelector("#models-check-message");
         const modelsCheckDots = document.querySelector("#models-check-dots");
+        const tokenizationTestInput = document.querySelector("#tokenization-test-input");
+        const tokenizationTestOutput = document.querySelector("#tokenization-test-output");
+        const tokenizationTestStatus = document.querySelector("#tokenization-test-status");
         const proxyUrl = new URL(window.location.href);
         proxyUrl.pathname = proxyUrl.pathname.replace(/\/+$/, "") + "/v1";
         proxyUrl.search = "";
@@ -1569,6 +1657,70 @@ UI_PAGE = r"""<!doctype html>
             }
         }
 
+        function getCurrentTokenizationSettings() {
+            const config = structuredClone(loadedConfig);
+            if (!config.checks || typeof config.checks !== "object" || Array.isArray(config.checks)) {
+                config.checks = {};
+            }
+            if (!config.gliner2_labels || typeof config.gliner2_labels !== "object"
+                || Array.isArray(config.gliner2_labels)) {
+                config.gliner2_labels = {};
+            }
+            for (const row of settingsContainer.querySelectorAll(".pii-row")) {
+                const entry = config.checks[row.dataset.configKey];
+                if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+                entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
+                const regexValue = row.querySelector('[data-setting="regex"]').value;
+                entry.regex = regexValue === "" ? null : regexValue;
+            }
+            for (const row of labelSettingsContainer.querySelectorAll(".pii-row")) {
+                const entry = config.gliner2_labels[row.dataset.configKey];
+                if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+                entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
+            }
+            return config;
+        }
+
+        let tokenizationTestRevision = 0;
+        tokenizationTestInput.addEventListener("input", () => {
+            tokenizationTestRevision += 1;
+            tokenizationTestOutput.value = "";
+            tokenizationTestStatus.textContent = "";
+            tokenizationTestStatus.dataset.state = "";
+        });
+        tokenizationTestInput.addEventListener("blur", async () => {
+            const text = tokenizationTestInput.value;
+            const revision = ++tokenizationTestRevision;
+            tokenizationTestOutput.value = "";
+            tokenizationTestStatus.textContent = "";
+            tokenizationTestStatus.dataset.state = "";
+            if (!text) return;
+
+            try {
+                const startedAt = performance.now();
+                tokenizationTestStatus.textContent = "Tokenizing sample...";
+                const config = getCurrentTokenizationSettings();
+                const result = await requestJson("/api/ui/tokenize-test", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        text,
+                        checks: config.checks,
+                        gliner2_labels: config.gliner2_labels,
+                    }),
+                });
+                if (revision !== tokenizationTestRevision) return;
+                tokenizationTestOutput.value = result.tokenized;
+                const elapsedSeconds = (performance.now() - startedAt) / 1000;
+                tokenizationTestStatus.textContent =
+                    `Preview complete. Test took ${elapsedSeconds.toFixed(2)} seconds.`;
+            } catch (error) {
+                if (revision !== tokenizationTestRevision) return;
+                tokenizationTestStatus.dataset.state = "error";
+                tokenizationTestStatus.textContent = error.message;
+            }
+        });
+
         document.querySelector("#add-regex-check-button").addEventListener("click", () => {
             regexCheckForm.reset();
             regexCheckDialogNote.textContent = "";
@@ -1864,6 +2016,14 @@ async def root():
     return HTMLResponse(UI_PAGE, headers={"Cache-Control": "no-store"})
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return FileResponse(
+        Path(__file__).parent / "assets" / "favicon.ico",
+        media_type="image/gif",
+    )
+
+
 @app.post("/ui/login")
 async def ui_login(request: Request):
     if not UI_ACCESS_KEY:
@@ -1920,9 +2080,7 @@ async def add_ui_regex_check(request: Request):
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise HTTPException(status_code=400, detail="Regex check must be valid JSON")
     if not isinstance(payload, dict):
-        raise HTTPException(
-            status_code=400, detail="Regex check must be a JSON object"
-        )
+        raise HTTPException(status_code=400, detail="Regex check must be a JSON object")
 
     name = payload.get("name")
     if not isinstance(name, str) or not name.strip():
@@ -1964,7 +2122,9 @@ async def add_ui_regex_check(request: Request):
         save_ui_config(config)
     except (OSError, RuntimeError) as exc:
         logging.exception("Unable to save regex check")
-        raise HTTPException(status_code=500, detail="Unable to save regex check") from exc
+        raise HTTPException(
+            status_code=500, detail="Unable to save regex check"
+        ) from exc
 
     ACTIVE_REDACTION_CHECKS = redaction_checks
     return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
@@ -2251,6 +2411,46 @@ async def put_ui_config(request: Request):
     return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
 
+@app.post("/api/ui/tokenize-test")
+async def tokenize_test(request: Request):
+    check_ui_auth(request)
+    body = await read_request_body_limited(request, 256 * 1024)
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(
+            status_code=400, detail="Tokenization test must be valid JSON"
+        )
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400, detail="Tokenization test must be a JSON object"
+        )
+
+    text = payload.get("text")
+    if not isinstance(text, str):
+        raise HTTPException(status_code=400, detail="Sample text must be a string")
+    if len(text) > 20_000:
+        raise HTTPException(status_code=413, detail="Sample text is too large")
+
+    config = {
+        "checks": payload.get("checks", {}),
+        "gliner2_labels": payload.get("gliner2_labels", {}),
+    }
+    try:
+        redaction_checks = compile_redaction_checks(config)
+        gliner2_labels = compile_gliner2_labels(config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    tokenized, _counts = tokenize_text(
+        text,
+        TokenVault(),
+        redaction_checks=redaction_checks,
+        gliner2_labels=gliner2_labels,
+    )
+    return JSONResponse({"tokenized": tokenized}, headers={"Cache-Control": "no-store"})
+
+
 @app.put("/api/ui/proxy-key")
 async def put_ui_proxy_key(request: Request):
     global PROXY_API_KEY
@@ -2348,9 +2548,7 @@ def sse_encode(event: dict) -> bytes:
     ).encode("utf-8")
 
 
-async def stream_chat_completion(
-    upstream: httpx.Response, token_vault: TokenVault
-):
+async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVault):
     """
     Restore tokens incrementally while preserving OpenAI-style SSE chunks.
 

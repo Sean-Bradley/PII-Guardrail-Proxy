@@ -129,7 +129,7 @@
     "url": {
       "enabled": true
     },
-    "filename": {
+    "file_name": {
       "enabled": true
     }
   },
@@ -138,38 +138,14 @@
       "enabled": false,
       "regex": "\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b"
     },
-    "credit_card_pan": {
-      "enabled": false,
-      "regex": "\\b(?:\\d[ -]*){15}\\d\\b"
-    },
-    "phone_number": {
-      "enabled": false,
-      "regex": "(?<!\\w)(?:\\+\\d{1,3}[ .-]?)?(?:\\(?\\d{2,5}\\)?[ .-]?)\\d{3,4}[ .-]?\\d{3,4}(?!\\w)"
-    },
-    "ssn": {
-      "enabled": false,
-      "regex": "\\b(?!000|666|9\\d{2})\\d{3}-(?!00)\\d{2}-(?!0000)\\d{4}\\b"
-    },
-    "ip_address": {
-      "enabled": false,
-      "regex": "\\b(?:(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\.){3}(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)\\b"
-    },
-    "medical_record_number": {
-      "enabled": false,
-      "regex": "(?i)\\b(?:MRN|Medical\\s*Record(?:\\s*(?:No|Number|#))?|Patient\\s*ID|Hospital\\s*(?:No|Number|#)|Chart\\s*(?:No|Number|#))[\\s:#-]*([A-Z]{0,3}\\d{5,10}[A-Z0-9]?)\\b"
-    },
-    "date_of_birth": {
-      "enabled": false,
-      "regex": "\\b(?:0?[1-9]|[12]\\d|3[01])[/-](?:0?[1-9]|1[0-2])[/-](?:19|20)\\d{2}\\b"
-    },
-    "cvv": {
-      "enabled": false,
-      "regex": "(?i)\\b(?:CVV|CVC|CVV2|CVC2|security code)\\s*[:#-]?\\s*\\d{3,4}\\b"
+    "NPI": {
+      "enabled": true,
+      "regex": "\\bNPI:\\s*\\d{10}\\b"
     }
   },
   "VLLM_BASE_URL": "http://192.168.1.19:1234/v1",
-  "VLLM_API_KEY": "12345",
-  "PROXY_API_KEY": "ddf2f62547d60d18f01768dda2b75c59dacdb28a7bdb6b13d5ce0a8420402235",
+  "VLLM_API_KEY": "",
+  "PROXY_API_KEY": "",
   "DEBUG_LOG_DOWNSTREAM_REQUESTS": true,
   "DEBUG_LOG_CLIENT_RESPONSES": false
 }

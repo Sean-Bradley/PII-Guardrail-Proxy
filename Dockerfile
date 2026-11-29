@@ -9,6 +9,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py tokenization.py ./
+COPY assets/ ./assets/
 
 RUN useradd --create-home --uid 10001 appuser \
     && chown -R appuser:appuser /app

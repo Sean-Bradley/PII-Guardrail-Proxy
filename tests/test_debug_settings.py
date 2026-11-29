@@ -243,6 +243,40 @@ class DebugSettingsTests(unittest.TestCase):
         self.assertRegex(tokenized, r"\[CREDIT_CARD_PAN_[A-Za-z0-9_-]{22}\]")
         self.assertEqual(counts, {"credit_card_pan": 1})
 
+    def test_tokenization_test_uses_transient_regex_settings(self):
+        class RequestBody:
+            def __init__(self, body):
+                self.body = body
+
+            async def stream(self):
+                yield self.body
+
+        previous_auth = main.check_ui_auth
+        self.addCleanup(setattr, main, "check_ui_auth", previous_auth)
+        main.check_ui_auth = lambda _request: None
+
+        response = asyncio.run(
+            main.tokenize_test(
+                RequestBody(
+                    json.dumps(
+                        {
+                            "text": "Reference 1234",
+                            "checks": {
+                                "sample_number": {
+                                    "enabled": True,
+                                    "regex": r"\d{4}",
+                                }
+                            },
+                            "gliner2_labels": {},
+                        }
+                    ).encode("utf-8")
+                )
+            )
+        )
+
+        tokenized = json.loads(response.body)["tokenized"]
+        self.assertRegex(tokenized, r"Reference \[SAMPLE_NUMBER_[A-Za-z0-9_-]{22}\]")
+
     def test_gliner2_runs_before_regex_checks(self):
         class StubModel:
             def __init__(self):
@@ -320,6 +354,42 @@ class DebugSettingsTests(unittest.TestCase):
         self.assertEqual(counts, {"full_name": 1})
         self.assertEqual(restore_counts, {"full_name": 1})
 
+    def test_gliner2_redacts_repeated_exact_entity_mentions(self):
+        class FirstOccurrenceModel:
+            @staticmethod
+            def extract_entities(text, _labels, **_kwargs):
+                start = text.index("Sean Bradley")
+                return {
+                    "entities": {
+                        "full_name": [
+                            {
+                                "start": start,
+                                "end": start + len("Sean Bradley"),
+                                "confidence": 0.95,
+                            }
+                        ]
+                    }
+                }
+
+        text = "Sean Bradley CV.docx; Sean Bradley CV.docx; Sean Bradleyson"
+        counts = Counter()
+        vault = main.TokenVault()
+        tokenized = main.tokenize_pii(
+            text,
+            FirstOccurrenceModel(),
+            {"full_name": {"enabled": True}},
+            vault,
+            counts=counts,
+        )
+        restored, restore_counts = vault.restore_text(tokenized)
+
+        self.assertNotIn("Sean Bradley CV.docx", tokenized)
+        self.assertIn("Sean Bradleyson", tokenized)
+        self.assertEqual(tokenized.count("[FULL_NAME_"), 2)
+        self.assertEqual(counts, {"full_name": 2})
+        self.assertEqual(restored, text)
+        self.assertEqual(restore_counts, {"full_name": 2})
+
     def test_debug_payload_is_written_to_stdout(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -342,7 +412,7 @@ class DebugSettingsTests(unittest.TestCase):
             main.debug_log_client_response(b'{"choices":[]}')
         self.assertIn('{"choices":[]}', output.getvalue())
 
-    def test_chat_tokenization_only_changes_message_content(self):
+    def test_chat_tokenization_changes_message_content_and_nested_document_context(self):
         previous_checks = main.ACTIVE_REDACTION_CHECKS
         self.addCleanup(setattr, main, "ACTIVE_REDACTION_CHECKS", previous_checks)
         main.ACTIVE_REDACTION_CHECKS = [
@@ -356,6 +426,12 @@ class DebugSettingsTests(unittest.TestCase):
                     "role": "user",
                     "name": "gpt-4",
                     "content": [{"type": "text", "text": "use gpt-4"}],
+                    "documentContext": [
+                        {
+                            "filename": "gpt-4.docx",
+                            "text": "patient gpt-4",
+                        }
+                    ],
                 }
             ],
         }
@@ -370,8 +446,45 @@ class DebugSettingsTests(unittest.TestCase):
         self.assertNotEqual(
             tokenized["messages"][0]["content"][0]["text"], "use gpt-4"
         )
+        self.assertNotEqual(
+            tokenized["messages"][0]["documentContext"][0]["filename"],
+            "gpt-4.docx",
+        )
+        self.assertNotEqual(
+            tokenized["messages"][0]["documentContext"][0]["text"], "patient gpt-4"
+        )
         self.assertEqual(payload["messages"][0]["content"][0]["text"], "use gpt-4")
+        self.assertEqual(
+            payload["messages"][0]["documentContext"][0]["filename"], "gpt-4.docx"
+        )
+        self.assertEqual(
+            payload["messages"][0]["documentContext"][0]["text"], "patient gpt-4"
+        )
+        self.assertEqual(counts, {"model_tag": 2, "attachment_filename": 1})
+
+    def test_document_context_is_tokenized_without_messages(self):
+        previous_checks = main.ACTIVE_REDACTION_CHECKS
+        self.addCleanup(setattr, main, "ACTIVE_REDACTION_CHECKS", previous_checks)
+        main.ACTIVE_REDACTION_CHECKS = [("model_tag", re.compile("gpt-4"))]
+        payload = {"documentContext": {"text": "patient gpt-4"}}
+
+        tokenized, counts = main.tokenize_chat_messages(payload, main.TokenVault())
+
+        self.assertNotEqual(tokenized["documentContext"]["text"], "patient gpt-4")
+        self.assertEqual(payload["documentContext"]["text"], "patient gpt-4")
         self.assertEqual(counts, {"model_tag": 1})
+
+    def test_bracketed_attachment_filename_is_redacted(self):
+        tokenized, counts = main.tokenize_text(
+            "Attachment: [Alex Smith CV.docx]",
+            main.TokenVault(),
+            redaction_checks=[],
+            gliner2_labels={},
+        )
+
+        self.assertNotIn("Alex Smith CV.docx", tokenized)
+        self.assertRegex(tokenized, r"\[ATTACHMENT_FILENAME_[A-Za-z0-9_-]{22}\]")
+        self.assertEqual(counts, {"attachment_filename": 1})
 
 
 if __name__ == "__main__":
