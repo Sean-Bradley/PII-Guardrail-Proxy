@@ -4,19 +4,19 @@
       "enabled": true
     },
     "full_name": {
-      "enabled": false
+      "enabled": true
     },
     "first_name": {
-      "enabled": false
+      "enabled": true
     },
     "middle_name": {
-      "enabled": false
+      "enabled": true
     },
     "last_name": {
-      "enabled": false
+      "enabled": true
     },
     "date_of_birth": {
-      "enabled": false
+      "enabled": true
     },
     "email": {
       "enabled": true
@@ -25,127 +25,151 @@
       "enabled": true
     },
     "address": {
-      "enabled": false
+      "enabled": true
     },
     "street_address": {
-      "enabled": false
+      "enabled": true
     },
     "city": {
-      "enabled": false
+      "enabled": true
     },
     "state_or_region": {
-      "enabled": false
+      "enabled": true
     },
     "postal_code": {
-      "enabled": false
+      "enabled": true
     },
     "country": {
-      "enabled": false
+      "enabled": true
     },
     "government_id": {
-      "enabled": false
+      "enabled": true
     },
     "national_id_number": {
-      "enabled": false
+      "enabled": true
     },
     "passport_number": {
-      "enabled": false
+      "enabled": true
     },
     "drivers_license_number": {
-      "enabled": false
+      "enabled": true
     },
     "license_number": {
-      "enabled": false
+      "enabled": true
     },
     "tax_id": {
-      "enabled": false
+      "enabled": true
     },
     "tax_number": {
-      "enabled": false
+      "enabled": true
     },
     "bank_account": {
-      "enabled": false
+      "enabled": true
     },
     "account_number": {
-      "enabled": false
+      "enabled": true
     },
     "routing_number": {
-      "enabled": false
+      "enabled": true
     },
     "iban": {
-      "enabled": false
+      "enabled": true
     },
     "payment_card": {
-      "enabled": false
+      "enabled": true
     },
     "card_number": {
-      "enabled": false
+      "enabled": true
     },
     "card_expiry": {
-      "enabled": false
+      "enabled": true
     },
     "card_cvv": {
-      "enabled": false
+      "enabled": true
     },
     "username": {
-      "enabled": false
+      "enabled": true
     },
     "ip_address": {
-      "enabled": false
+      "enabled": true
     },
     "account_id": {
-      "enabled": false
+      "enabled": true
     },
     "sensitive_account_id": {
-      "enabled": false
+      "enabled": true
     },
     "password": {
-      "enabled": false
+      "enabled": true
     },
     "secret": {
-      "enabled": false
+      "enabled": true
     },
     "api_key": {
-      "enabled": false
+      "enabled": true
     },
     "access_token": {
-      "enabled": false
+      "enabled": true
     },
     "recovery_code": {
-      "enabled": false
+      "enabled": true
     },
     "sensitive_date": {
-      "enabled": false
+      "enabled": true
     },
     "document_date": {
-      "enabled": false
+      "enabled": true
     },
     "expiration_date": {
-      "enabled": false
+      "enabled": true
     },
     "transaction_date": {
-      "enabled": false
+      "enabled": true
     },
     "url": {
       "enabled": true
     },
     "file_name": {
-      "enabled": false
+      "enabled": true
     }
   },
   "checks": {
     "email": {
-      "enabled": false,
+      "enabled": true,
       "regex": "\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b"
     },
     "NPI": {
       "enabled": true,
       "regex": "\\bNPI:\\s*\\d{10}\\b"
+    },
+    "url": {
+      "enabled": true,
+      "regex": "(http|ftp|https):\\/\\/([\\w_-]+(?:(?:\\.[\\w_-]+)+))([\\w.,@?^=%&:\\/~+#-]*[\\w@?^=%&\\/~+#-])"
     }
   },
   "VLLM_BASE_URL": "http://192.168.1.19:1234/v1",
-  "VLLM_API_KEY": "",
-  "PROXY_API_KEY": "",
+  "VLLM_API_KEY": "12345",
+  "safety_checks": {
+    "prompt_safety": {
+      "enabled": true
+    },
+    "prompt_toxicity": {
+      "enabled": true
+    },
+    "jailbreak_detection": {
+      "enabled": true
+    },
+    "response_safety": {
+      "enabled": true
+    },
+    "response_toxicity": {
+      "enabled": true
+    },
+    "response_refusal": {
+      "enabled": true
+    }
+  },
+  "PROXY_API_KEY": "ddf2f62547d60d18f01768dda2b75c59dacdb28a7bdb6b13d5ce0a8420402235",
   "DEBUG_LOG_DOWNSTREAM_REQUESTS": true,
   "DEBUG_LOG_CLIENT_RESPONSES": false
 }

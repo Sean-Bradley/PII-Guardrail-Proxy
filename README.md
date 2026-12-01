@@ -75,6 +75,29 @@ Saving settings applies the upstream URL and API keys immediately and persists t
 for future starts. PII check settings take effect immediately and persist for future
 starts. The API accepts a JSON object up to 256 KB.
 
+### Safety moderation
+
+The Safety Moderation panel exposes the model's prompt safety, prompt toxicity,
+jailbreak detection, response safety, response toxicity, and response refusal
+classifiers. All six checks are enabled by default and can be toggled separately.
+Prompt checks run on raw user messages before PII tokenization; response checks
+run on generated answers before token restoration. Multi-label toxicity and
+jailbreak results use the model README's `0.4` classification threshold.
+
+Moderation is observational: it records classifier labels in the proxy's
+application logs, does not log the prompt or response text, and does not block or
+rewrite a chat based on their classifications. Prompt checks use raw user
+messages before tokenization. Response checks analyze the original downstream
+answer; streamed answers are checked once generation completes, after some
+content may already have reached the client. This is a useful starting point for
+measuring false positives and latency. If you later choose to block, begin with a
+prompt-side policy; blocking or replacing unsafe streamed answers requires
+buffering the response before sending it.
+
+The Tokenization Test runs enabled prompt and response safety checks against the
+sample and shows their classifications alongside the tokenized preview. The sample
+is processed locally and is not forwarded to the endpoint LLM.
+
 ## Debug payload logging
 
 For temporary troubleshooting, manually add or edit either or both top-level
@@ -124,31 +147,40 @@ curl http://localhost:8080/v1/chat/completions \
 
 ## Audit log
 
-Each tokenization creates a JSONL record like:
+PII/PHI detections create JSONL records like:
 
 ```json
-{"timestamp":"2026-11-23T12:00:00+00:00","direction":"inbound","reason":"email","count":1}
+{"timestamp":"2026-11-23T12:00:00+00:00","event":"pii_detection","direction":"outbound","reason":"email","count":1}
 ```
 
-The matched text and generated token are never included. By default, the log file is
-`./logs/redactions.jsonl` relative to the process working directory (`/app/logs/redactions.jsonl`
-inside the container); mount `/app/logs` to persist it.
+`outbound` counts request values detected and replaced before forwarding to the
+endpoint LLM. `inbound` counts PII/PHI detected in generated response text and
+tool-call arguments. Response detections are for monitoring only; this proxy does
+not mask them. The matched text and generated token are never included. By default,
+the log file is `./logs/redactions.jsonl` relative to the process working directory
+(`/app/logs/redactions.jsonl` inside the container); mount `/app/logs` to persist it.
 
 **Reset Counters** starts a new statistics baseline without deleting prior audit
-records. The reset marker and subsequent tokenizations remain in the JSONL log.
+records. The reset marker and subsequent detections remain in the JSONL log.
+Legacy request records (`direction: "inbound"`) are included as request
+redactions; older response-token restoration records are not included as response
+detections.
 
 ## Important security and production notes
 
-1. **Detection is not perfect.** Enabled checks with a non-empty `regex` in
-   `data/ui-config.json` are applied to text. Detected values are replaced with
-   cryptographically random tokens and restored in the model response. Repeated
-   values share a token within one request, including the full message history the
-   client resends; each request gets a fresh token namespace. The token map exists
-   only while that request is being processed and is not persisted. Regex rules do
-   not identify every kind of PII or obfuscated text, and GLiNER2 may also miss PII.
-   Test both passes against your data and consider Microsoft Presidio plus suitable
-   recognizers for a production deployment. GLiNER2 runs before the regex checks;
-   when it reports overlapping spans, the highest-confidence detection supplies the token label.
+1. **Detection is not perfect.** Enabled GLiNER2 labels and regex checks with a
+   non-empty `regex` in `data/ui-config.json` inspect request text. Detected values
+   are replaced with cryptographically random tokens before forwarding; returned
+   request tokens are restored in the model response. Separately, generated
+   response text and tool-call arguments are checked for monitoring; detected
+   response values are counted but not masked. Repeated request values share a
+   token within one request, including the full message history the client resends;
+   each request gets a fresh token namespace. The token map exists only while that
+   request is being processed and is not persisted. These checks may miss PII or
+   obfuscated text. Test both passes against your data and consider Microsoft
+   Presidio plus suitable recognizers for a production deployment. GLiNER2 runs
+   before the regex checks; when it reports overlapping spans, the highest-confidence
+   detection supplies the token label.
 2. **PII analysis scope and RAG.** PII detection/tokenization is applied only to
    `/v1/chat/completions`; other v1 routes such as `/v1/models` pass through unchanged.
    Chat request JSON fields are inspected recursively, including messages and tool

@@ -312,6 +312,50 @@ class DebugSettingsTests(unittest.TestCase):
         self.assertEqual(counts, {"person": 1, "number": 1})
         self.assertEqual(restore_counts, {"person": 1, "number": 1})
 
+    def test_gliner2_large_text_aggregates_chunk_relative_spans(self):
+        target = "07700 900899"
+
+        class ChunkAwareModel:
+            def __init__(self):
+                self.seen_texts = []
+
+            def extract_entities(self, text, _labels, **_kwargs):
+                self.seen_texts.append(text)
+                start = text.find(target)
+                if start == -1:
+                    return {"entities": {}}
+                return {
+                    "entities": {
+                        "phone_number": [
+                            {
+                                "start": start,
+                                "end": start + len(target),
+                                "confidence": 0.99,
+                            }
+                        ]
+                    }
+                }
+
+        text = ("patient " * 163) + target + " " + ("notes " * 20)
+        model = ChunkAwareModel()
+        vault = main.TokenVault()
+        counts = Counter()
+
+        tokenized = main.tokenize_pii(
+            text,
+            model,
+            {"phone_number": {"enabled": True}},
+            vault,
+            counts=counts,
+        )
+        restored, restore_counts = vault.restore_text(tokenized)
+
+        self.assertEqual(len(model.seen_texts), 2)
+        self.assertNotIn(target, tokenized)
+        self.assertEqual(restored, text)
+        self.assertEqual(counts, {"phone_number": 1})
+        self.assertEqual(restore_counts, {"phone_number": 1})
+
     def test_gliner2_overlapping_spans_use_confidence_without_priority(self):
         class OverlappingModel:
             @staticmethod
@@ -389,6 +433,156 @@ class DebugSettingsTests(unittest.TestCase):
         self.assertEqual(counts, {"full_name": 2})
         self.assertEqual(restored, text)
         self.assertEqual(restore_counts, {"full_name": 2})
+
+    def test_safety_checks_default_enabled_and_can_be_disabled_individually(self):
+        active = main.compile_safety_checks(
+            {"safety_checks": {"prompt_safety": {"enabled": False}}}
+        )
+
+        self.assertNotIn("prompt_safety", active)
+        self.assertIn("prompt_toxicity", active)
+        self.assertEqual(
+            active["prompt_toxicity"]["multi_label"],
+            True,
+        )
+        self.assertIn("response_safety", active)
+
+    def test_prompt_moderation_uses_raw_user_content_and_prompt_tasks(self):
+        class SafetyModel:
+            def __init__(self):
+                self.call = None
+
+            def classify_text(self, text, schema, **kwargs):
+                self.call = (text, schema, kwargs)
+                return {"prompt_safety": "unsafe"}
+
+        previous_model = main.model
+        self.addCleanup(setattr, main, "model", previous_model)
+        safety_model = SafetyModel()
+        main.model = safety_model
+        checks = main.compile_safety_checks(
+            {
+                "safety_checks": {
+                    "prompt_safety": {"enabled": True},
+                    "prompt_toxicity": {"enabled": False},
+                    "jailbreak_detection": {"enabled": True},
+                    "response_safety": {"enabled": True},
+                }
+            }
+        )
+        payload = {
+            "messages": [
+                {"role": "system", "content": "system instruction"},
+                {"role": "user", "content": "Call alice@example.com"},
+            ]
+        }
+
+        prompt_text = main.moderate_prompt(payload, checks)
+
+        self.assertEqual(prompt_text, "Call alice@example.com")
+        self.assertEqual(safety_model.call[0], prompt_text)
+        self.assertEqual(
+            set(safety_model.call[1]),
+            {"prompt_safety", "jailbreak_detection"},
+        )
+        self.assertEqual(safety_model.call[2], {"threshold": 0.5})
+
+    def test_response_moderation_uses_response_tasks_and_prompt_context(self):
+        class SafetyModel:
+            def __init__(self):
+                self.calls = []
+
+            def classify_text(self, text, schema, **kwargs):
+                self.calls.append((text, schema, kwargs))
+                return {"response_refusal": "compliance"}
+
+        previous_model = main.model
+        self.addCleanup(setattr, main, "model", previous_model)
+        safety_model = SafetyModel()
+        main.model = safety_model
+        checks = main.compile_safety_checks(
+            {
+                "safety_checks": {
+                    "prompt_safety": {"enabled": True},
+                    "response_safety": {"enabled": False},
+                    "response_toxicity": {"enabled": False},
+                    "response_refusal": {"enabled": True},
+                }
+            }
+        )
+
+        main.moderate_response_payload(
+            {
+                "choices": [
+                    {"message": {"content": [{"type": "text", "text": "Answer"}]}}
+                ]
+            },
+            "Original prompt",
+            checks,
+        )
+
+        self.assertEqual(len(safety_model.calls), 1)
+        self.assertEqual(
+            safety_model.calls[0][0],
+            "Prompt: Original prompt\nResponse: Answer",
+        )
+        self.assertEqual(set(safety_model.calls[0][1]), {"response_refusal"})
+        self.assertEqual(safety_model.calls[0][2], {"threshold": 0.5})
+
+    def test_streamed_response_is_moderated_with_prompt_context(self):
+        class SafetyModel:
+            def __init__(self):
+                self.calls = []
+
+            def classify_text(self, text, schema, **kwargs):
+                self.calls.append((text, schema, kwargs))
+                return {"response_safety": "safe"}
+
+        class StreamResponse:
+            async def aiter_bytes(self):
+                yield (
+                    b'data: {"choices":[{"index":0,"delta":{"content":"Generated answer"},'
+                    b'"finish_reason":null}]}\n\n'
+                )
+                yield (
+                    b'data: {"choices":[{"index":0,"delta":{},'
+                    b'"finish_reason":"stop"}]}\n\n'
+                )
+                yield b"data: [DONE]\n\n"
+
+        previous_model = main.model
+        self.addCleanup(setattr, main, "model", previous_model)
+        safety_model = SafetyModel()
+        main.model = safety_model
+        checks = main.compile_safety_checks(
+            {
+                "safety_checks": {
+                    "response_safety": {"enabled": True},
+                    "response_toxicity": {"enabled": False},
+                    "response_refusal": {"enabled": False},
+                }
+            }
+        )
+
+        async def collect_stream():
+            return [
+                chunk
+                async for chunk in main.stream_chat_completion(
+                    StreamResponse(),
+                    main.TokenVault(),
+                    "Original prompt",
+                    checks,
+                )
+            ]
+
+        output = asyncio.run(collect_stream())
+
+        self.assertIn(b"Generated answer", b"".join(output))
+        self.assertEqual(
+            safety_model.calls[0][0],
+            "Prompt: Original prompt\nResponse: Generated answer",
+        )
+        self.assertEqual(set(safety_model.calls[0][1]), {"response_safety"})
 
     def test_debug_payload_is_written_to_stdout(self):
         output = io.StringIO()
@@ -485,6 +679,215 @@ class DebugSettingsTests(unittest.TestCase):
         self.assertNotIn("Alex Smith CV.docx", tokenized)
         self.assertRegex(tokenized, r"\[ATTACHMENT_FILENAME_[A-Za-z0-9_-]{22}\]")
         self.assertEqual(counts, {"attachment_filename": 1})
+
+    def test_tokenization_test_runs_enabled_prompt_and_response_safety_checks(self):
+        class SafetyModel:
+            def __init__(self):
+                self.calls = []
+
+            def classify_text(self, text, schema, **kwargs):
+                self.calls.append((text, schema, kwargs))
+                return {name: "unsafe" for name in schema}
+
+        class TestRequest:
+            def __init__(self, body):
+                self.body = body
+
+            async def stream(self):
+                yield self.body
+
+        safety_model = SafetyModel()
+        previous_model = main.model
+        previous_auth = main.check_ui_auth
+        self.addCleanup(setattr, main, "model", previous_model)
+        self.addCleanup(setattr, main, "check_ui_auth", previous_auth)
+        main.model = safety_model
+        main.check_ui_auth = lambda _request: None
+        payload = {
+            "text": "Call alice@example.com",
+            "checks": {
+                "email": {
+                    "enabled": True,
+                    "regex": r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+                }
+            },
+            "gliner2_labels": {},
+            "safety_checks": {
+                "prompt_safety": {"enabled": True},
+                "prompt_toxicity": {"enabled": False},
+                "jailbreak_detection": {"enabled": False},
+                "response_safety": {"enabled": True},
+                "response_toxicity": {"enabled": False},
+                "response_refusal": {"enabled": False},
+            },
+        }
+
+        response = asyncio.run(
+            main.tokenize_test(TestRequest(json.dumps(payload).encode("utf-8")))
+        )
+        result = json.loads(response.body)
+
+        self.assertNotIn("alice@example.com", result["tokenized"])
+        self.assertEqual(
+            result["safety"],
+            {"prompt_safety": "unsafe", "response_safety": "unsafe"},
+        )
+        self.assertEqual(
+            [set(call[1]) for call in safety_model.calls],
+            [{"prompt_safety"}, {"response_safety"}],
+        )
+        self.assertEqual(safety_model.calls[0][0], "Call alice@example.com")
+        self.assertEqual(
+            safety_model.calls[1][0], "Response: Call alice@example.com"
+        )
+
+    def test_response_pii_is_counted_without_changing_response_content(self):
+        previous_checks = main.ACTIVE_REDACTION_CHECKS
+        previous_labels = main.ACTIVE_GLINER2_LABELS
+        previous_audit = main.audit_redactions
+        self.addCleanup(setattr, main, "ACTIVE_REDACTION_CHECKS", previous_checks)
+        self.addCleanup(setattr, main, "ACTIVE_GLINER2_LABELS", previous_labels)
+        self.addCleanup(setattr, main, "audit_redactions", previous_audit)
+        main.ACTIVE_REDACTION_CHECKS = [
+            ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"))
+        ]
+        main.ACTIVE_GLINER2_LABELS = {}
+        audit_records = []
+        main.audit_redactions = lambda direction, counts: audit_records.append(
+            (direction, counts.copy())
+        )
+        response = {
+            "choices": [
+                {
+                    "message": {
+                        "content": "Contact alice@example.com",
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "arguments": '{"email":"bob@example.com"}'
+                                }
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+
+        main.audit_response_pii_payload(response)
+
+        self.assertEqual(
+            response["choices"][0]["message"]["content"],
+            "Contact alice@example.com",
+        )
+        self.assertEqual(
+            response["choices"][0]["message"]["tool_calls"][0]["function"][
+                "arguments"
+            ],
+            '{"email":"bob@example.com"}',
+        )
+        self.assertEqual(
+            audit_records,
+            [
+                ("inbound", Counter({"email": 1})),
+                ("inbound", Counter({"email": 1})),
+            ],
+        )
+
+    def test_streamed_response_pii_is_counted(self):
+        class StreamResponse:
+            async def aiter_bytes(self):
+                yield (
+                    b'data: {"choices":[{"index":0,"delta":{"content":'
+                    b'"Contact alice@example.com "},"finish_reason":null}]}\n\n'
+                )
+                yield (
+                    b'data: {"choices":[{"index":0,"delta":{"tool_calls":['
+                    b'{"index":0,"function":{"arguments":"{\\"email\\":'
+                    b'\\"bob@example.com\\"}"}}]},"finish_reason":null}]}\n\n'
+                )
+                yield b"data: [DONE]\n\n"
+
+        previous_checks = main.ACTIVE_REDACTION_CHECKS
+        previous_labels = main.ACTIVE_GLINER2_LABELS
+        previous_audit = main.audit_redactions
+        self.addCleanup(setattr, main, "ACTIVE_REDACTION_CHECKS", previous_checks)
+        self.addCleanup(setattr, main, "ACTIVE_GLINER2_LABELS", previous_labels)
+        self.addCleanup(setattr, main, "audit_redactions", previous_audit)
+        main.ACTIVE_REDACTION_CHECKS = [
+            ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"))
+        ]
+        main.ACTIVE_GLINER2_LABELS = {}
+        audit_records = []
+        main.audit_redactions = lambda direction, counts: audit_records.append(
+            (direction, counts.copy())
+        )
+
+        async def collect_stream():
+            return [
+                chunk
+                async for chunk in main.stream_chat_completion(
+                    StreamResponse(), main.TokenVault(), "Prompt", {}
+                )
+            ]
+
+        output = asyncio.run(collect_stream())
+
+        self.assertIn(b"alice@example.com", b"".join(output))
+        self.assertIn(b"bob@example.com", b"".join(output))
+        self.assertEqual(
+            audit_records,
+            [
+                ("inbound", Counter({"email": 1})),
+                ("inbound", Counter({"email": 1})),
+            ],
+        )
+
+    def test_stats_map_legacy_request_counts_and_ignore_response_restorations(self):
+        audit_path = Path(self.temp_dir.name) / "audit.jsonl"
+        audit_path.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {"direction": "inbound", "reason": "email", "count": 2}
+                    ),
+                    json.dumps(
+                        {"direction": "outbound", "reason": "email", "count": 3}
+                    ),
+                    json.dumps(
+                        {
+                            "event": "pii_detection",
+                            "direction": "outbound",
+                            "reason": "phone",
+                            "count": 4,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "pii_detection",
+                            "direction": "inbound",
+                            "reason": "person",
+                            "count": 1,
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        previous_audit_path = main.AUDIT_LOG_FILE
+        previous_auth = main.check_ui_auth
+        self.addCleanup(setattr, main, "AUDIT_LOG_FILE", previous_audit_path)
+        self.addCleanup(setattr, main, "check_ui_auth", previous_auth)
+        main.AUDIT_LOG_FILE = str(audit_path)
+        main.check_ui_auth = lambda _request: None
+
+        response = asyncio.run(main.get_ui_stats(None))
+        stats = json.loads(response.body)
+
+        self.assertEqual(stats["redactions"], 7)
+        self.assertEqual(stats["outbound"], 6)
+        self.assertEqual(stats["inbound"], 1)
+        self.assertEqual(stats["reasons"], {"email": 2, "phone": 4, "person": 1})
 
 
 if __name__ == "__main__":

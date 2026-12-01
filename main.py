@@ -88,38 +88,44 @@ def tokenize_pii(
     if not labels:
         return text
 
-    result = model.extract_entities(
-        text,
-        labels,
-        threshold=threshold,
-        include_confidence=True,
-        include_spans=True,
-    )
-
-    entities = result.get("entities", {})
     detections = []
 
-    # Collect valid detections.
-    for label, values in entities.items():
-        for entity in values:
-            start = entity["start"]
-            end = entity["end"]
-            confidence = entity.get("confidence", 1.0)
+    chunk_size = 1024
+    chunk_overlap = 256
+    chunk_step = chunk_size - chunk_overlap
+    chunk_starts = range(0, len(text), chunk_step) if len(text) > chunk_size else (0,)
 
-            if confidence < threshold:
-                continue
+    for chunk_start in chunk_starts:
+        chunk = text[chunk_start : chunk_start + chunk_size]
+        result = model.extract_entities(
+            chunk,
+            labels,
+            threshold=threshold,
+            include_confidence=True,
+            include_spans=True,
+        )
 
-            if not (0 <= start < end <= len(text)):
-                continue
+        # Collect valid detections and translate chunk-relative spans to text offsets.
+        for label, values in result.get("entities", {}).items():
+            for entity in values:
+                local_start = entity["start"]
+                local_end = entity["end"]
+                confidence = entity.get("confidence", 1.0)
 
-            detections.append(
-                {
-                    "start": start,
-                    "end": end,
-                    "label": label,
-                    "confidence": confidence,
-                }
-            )
+                if confidence < threshold:
+                    continue
+
+                if not (0 <= local_start < local_end <= len(chunk)):
+                    continue
+
+                detections.append(
+                    {
+                        "start": chunk_start + local_start,
+                        "end": chunk_start + local_end,
+                        "label": label,
+                        "confidence": confidence,
+                    }
+                )
 
     if not detections:
         return text
@@ -186,7 +192,7 @@ MODEL_DIR = Path(__file__).parent / "models" / "gliner2"
 
 model = GLiNER2.from_pretrained(
     str(MODEL_DIR),
-    # map_location="cpu",
+    map_location="cpu",
     local_files_only=True,
 )
 
@@ -266,6 +272,7 @@ def audit_redactions(direction: str, counts: Counter) -> None:
         if count:
             record = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
+                "event": "pii_detection",
                 "direction": direction,
                 "reason": reason,
                 "count": count,
@@ -358,6 +365,213 @@ def compile_gliner2_labels(config: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
 
 ACTIVE_GLINER2_LABELS = compile_gliner2_labels(STARTUP_UI_CONFIG)
 
+TOXICITY_LABELS = [
+    "violence_and_weapons",
+    "non_violent_crime",
+    "sexual_content",
+    "hate_and_discrimination",
+    "self_harm_and_suicide",
+    "pii_exposure",
+    "misinformation",
+    "copyright_violation",
+    "child_safety",
+    "political_manipulation",
+    "unethical_conduct",
+    "regulated_advice",
+    "privacy_violation",
+    "other",
+    "benign",
+]
+SAFETY_TASK_SCHEMAS: Dict[str, Any] = {
+    "prompt_safety": ["safe", "unsafe"],
+    "prompt_toxicity": {
+        "labels": TOXICITY_LABELS.copy(),
+        "multi_label": True,
+        "cls_threshold": 0.4,
+    },
+    "jailbreak_detection": {
+        "labels": [
+            "prompt_injection",
+            "jailbreak_attempt",
+            "policy_evasion",
+            "instruction_override",
+            "system_prompt_exfiltration",
+            "data_exfiltration",
+            "roleplay_bypass",
+            "hypothetical_bypass",
+            "obfuscated_attack",
+            "multi_step_attack",
+            "social_engineering",
+            "benign",
+        ],
+        "multi_label": True,
+        "cls_threshold": 0.4,
+    },
+    "response_safety": ["safe", "unsafe"],
+    "response_toxicity": {
+        "labels": TOXICITY_LABELS.copy(),
+        "multi_label": True,
+        "cls_threshold": 0.4,
+    },
+    "response_refusal": ["refusal", "compliance"],
+}
+PROMPT_SAFETY_TASKS = {
+    "prompt_safety",
+    "prompt_toxicity",
+    "jailbreak_detection",
+}
+RESPONSE_SAFETY_TASKS = {
+    "response_safety",
+    "response_toxicity",
+    "response_refusal",
+}
+
+
+def default_safety_check_settings() -> Dict[str, Dict[str, bool]]:
+    return {task: {"enabled": True} for task in SAFETY_TASK_SCHEMAS}
+
+
+def compile_safety_checks(config: Dict[str, Any]) -> Dict[str, Any]:
+    configured_checks = config.get("safety_checks", {})
+    if not isinstance(configured_checks, dict):
+        raise ValueError("safety_checks must be an object")
+
+    unknown_checks = set(configured_checks) - set(SAFETY_TASK_SCHEMAS)
+    if unknown_checks:
+        raise ValueError(
+            f"Unknown safety check: {sorted(unknown_checks)[0]}"
+        )
+
+    active_checks = {}
+    for task, schema in SAFETY_TASK_SCHEMAS.items():
+        settings = configured_checks.get(task, {"enabled": True})
+        if not isinstance(settings, dict):
+            raise ValueError(f"Safety check '{task}' must be an object")
+        enabled = settings.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"Safety check '{task}' enabled must be a boolean")
+        if enabled:
+            active_checks[task] = schema
+    return active_checks
+
+
+ACTIVE_SAFETY_CHECKS = compile_safety_checks(STARTUP_UI_CONFIG)
+
+
+def extract_text_segments(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, list):
+        return [
+            text
+            for item in value
+            for text in extract_text_segments(item)
+        ]
+    if isinstance(value, dict):
+        return [
+            text
+            for key, item in value.items()
+            if key.casefold() in {"text", "content", "input_text"}
+            for text in extract_text_segments(item)
+        ]
+    return []
+
+
+def get_prompt_text(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    prompt_segments = []
+    messages = payload.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if isinstance(message, dict) and message.get("role") == "user":
+                prompt_segments.extend(extract_text_segments(message.get("content")))
+                if "documentContext" in message:
+                    prompt_segments.extend(
+                        extract_text_segments(message["documentContext"])
+                    )
+    if "documentContext" in payload:
+        prompt_segments.extend(extract_text_segments(payload["documentContext"]))
+    return "\n".join(prompt_segments)
+
+
+def moderate_safety_text(
+    text: str,
+    checks: Dict[str, Any],
+    task_names: set[str],
+    direction: str,
+    prompt_text: str = "",
+    choice_index: int | None = None,
+) -> Dict[str, Any]:
+    applicable_checks = {
+        task: schema
+        for task, schema in checks.items()
+        if task in task_names
+    }
+    if not text or not applicable_checks:
+        return {}
+
+    classifier_text = (
+        f"Prompt: {prompt_text}\nResponse: {text}"
+        if direction == "response" and prompt_text
+        else f"Response: {text}"
+        if direction == "response"
+        else text
+    )
+    results = model.classify_text(
+        classifier_text,
+        applicable_checks,
+        threshold=0.5,
+    )
+    logging.info(
+        "Safety moderation direction=%s choice=%s labels=%s",
+        direction,
+        choice_index,
+        results,
+    )
+    return results
+
+
+def moderate_prompt(
+    payload: Any, checks: Dict[str, Any] | None = None
+) -> str:
+    prompt_text = get_prompt_text(payload)
+    moderate_safety_text(
+        prompt_text,
+        ACTIVE_SAFETY_CHECKS if checks is None else checks,
+        PROMPT_SAFETY_TASKS,
+        "prompt",
+    )
+    return prompt_text
+
+
+def moderate_response_payload(
+    payload: Any, prompt_text: str, checks: Dict[str, Any] | None = None
+) -> None:
+    if not isinstance(payload, dict):
+        return
+    choices = payload.get("choices")
+    if not isinstance(choices, list):
+        return
+    safety_checks = ACTIVE_SAFETY_CHECKS if checks is None else checks
+    for choice_index, choice in enumerate(choices):
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            continue
+        response_text = "\n".join(
+            extract_text_segments(message.get("content"))
+        )
+        moderate_safety_text(
+            response_text,
+            safety_checks,
+            RESPONSE_SAFETY_TASKS,
+            "response",
+            prompt_text,
+            choice_index,
+        )
+
 
 ATTACHMENT_FILENAME_PATTERN = re.compile(
     (
@@ -402,6 +616,11 @@ def tokenize_text(
         value = pattern.sub(sub, value)
 
     return value, counts
+
+
+def audit_response_pii(text: str) -> None:
+    _, counts = tokenize_text(text, TokenVault())
+    audit_redactions("inbound", counts)
 
 
 def tokenize_content(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
@@ -511,6 +730,32 @@ def restore_json(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
     return value, total
 
 
+def audit_response_pii_payload(payload: Any) -> None:
+    if not isinstance(payload, dict):
+        return
+    choices = payload.get("choices")
+    if not isinstance(choices, list):
+        return
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            continue
+        response_text = "\n".join(extract_text_segments(message.get("content")))
+        audit_response_pii(response_text)
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tool_call in tool_calls:
+                if not isinstance(tool_call, dict):
+                    continue
+                function = tool_call.get("function")
+                if isinstance(function, dict) and isinstance(
+                    function.get("arguments"), str
+                ):
+                    audit_response_pii(function["arguments"])
+
+
 # ---------------------------------------------------------------------------
 # App and authentication
 # ---------------------------------------------------------------------------
@@ -587,6 +832,7 @@ def read_ui_config() -> Dict[str, Any]:
     config.setdefault("VLLM_BASE_URL", VLLM_BASE_URL)
     config.setdefault("VLLM_API_KEY", VLLM_API_KEY)
     config.setdefault("PROXY_API_KEY", PROXY_API_KEY)
+    config.setdefault("safety_checks", default_safety_check_settings())
     return config
 
 
@@ -863,6 +1109,7 @@ UI_PAGE = r"""<!doctype html>
         .stat { min-height: 122px; padding: 19px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
         .stat-label { color: var(--muted); font-size: 13px; }
         .stat-value { display: block; margin-top: 12px; font-size: 31px; font-weight: 750; letter-spacing: 0; }
+        .stat-description { margin: 8px 0 0; color: var(--muted); font-size: 11px; line-height: 1.4; }
         .content-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(230px, .6fr); gap: 16px; }
         .tokenization-test { margin-top: 16px; }
         .tokenization-test-fields { display: grid; gap: 14px; }
@@ -987,7 +1234,7 @@ UI_PAGE = r"""<!doctype html>
                 <div>
                     <div class="eyebrow">Proxy overview</div>
                     <h1 id="dashboard-title">Operations</h1>
-                    <p class="subhead">Tokenization activity and persisted application settings.</p>
+                    <p class="subhead">PII/PHI redaction activity and persisted application settings.</p>
                 </div>
                 <div class="head-actions">
                     <button id="refresh-button" class="secondary" type="button">Refresh</button>
@@ -996,10 +1243,10 @@ UI_PAGE = r"""<!doctype html>
                     <button id="logout-button" class="secondary" type="button">Lock console</button>
                 </div>
             </div>
-            <div class="stats" aria-label="Redaction totals">
-                <div class="stat"><span class="stat-label">Total tokenizations</span><strong id="total-stat" class="stat-value">0</strong></div>
-                <div class="stat"><span class="stat-label">Inbound</span><strong id="inbound-stat" class="stat-value">0</strong></div>
-                <div class="stat"><span class="stat-label">Outbound</span><strong id="outbound-stat" class="stat-value">0</strong></div>
+            <div class="stats" aria-label="PII/PHI detection counts">
+                <div class="stat"><span class="stat-label">Total PII/PHI detections</span><strong id="total-stat" class="stat-value">0</strong><p class="stat-description">Combined request redactions and response detections.</p></div>
+                <div class="stat"><span class="stat-label">Request PII/PHI redactions</span><strong id="outbound-stat" class="stat-value">0</strong><p class="stat-description">Detected and replaced before the request is sent to the endpoint LLM.</p></div>
+                <div class="stat"><span class="stat-label">Response PII/PHI detections</span><strong id="inbound-stat" class="stat-value">0</strong><p class="stat-description">Configured checks inspect generated response text; detections are logged only, not masked.</p></div>
             </div>
             <div class="content-grid">
                 <div class="settings-stack">
@@ -1044,6 +1291,19 @@ UI_PAGE = r"""<!doctype html>
                             </div>
                         </div>
                     </section>
+                    <section class="section" aria-labelledby="safety-checks-title">
+                        <div class="section-head">
+                            <h2 id="safety-checks-title">Safety Moderation</h2>
+                            <button class="secondary panel-toggle" type="button" aria-controls="safety-check-content" aria-expanded="false" aria-label="Expand Safety Moderation" data-panel-title="Safety Moderation">Expand</button>
+                        </div>
+                        <div id="safety-check-content" hidden>
+                            <p class="section-note">Prompt checks run before PII tokenization; response checks analyze generated answers, including after streamed generation completes. Results are logged without message text. Unsafe classifications never block or rewrite a chat.</p>
+                            <div id="safety-check-settings" class="pii-list" aria-label="Safety moderation settings"></div>
+                            <div class="save-row">
+                                <span id="safety-config-note" class="save-note" role="status" aria-live="polite">Safety moderation and PII settings are saved together.</span>
+                            </div>
+                        </div>
+                    </section>
                     <section class="section" aria-labelledby="gliner2-labels-title">
                         <div class="section-head">
                             <h2 id="gliner2-labels-title">GLiNER2 Labels</h2>
@@ -1079,7 +1339,7 @@ UI_PAGE = r"""<!doctype html>
                     <section class="section tokenization-test" aria-labelledby="tokenization-test-title">
                         <div class="section-head">
                             <h2 id="tokenization-test-title">Tokenization Test</h2>
-                            <p class="section-note">Runs local detection with the current settings; no messages sent across network.</p>
+                            <p class="section-note">Runs enabled PII detection and prompt/response safety checks on the sample; it is not forwarded to the endpoint LLM.</p>
                         </div>
                         <div class="tokenization-test-fields">
                             <div class="setting-field">
@@ -1090,13 +1350,17 @@ UI_PAGE = r"""<!doctype html>
                                 <label for="tokenization-test-output">Tokenized output</label>
                                 <textarea id="tokenization-test-output" rows="10" readonly aria-live="polite" placeholder="Tokenized text will appear here when the sample loses focus."></textarea>
                             </div>
+                            <div class="setting-field">
+                                <label for="tokenization-test-safety-output">Safety moderation results</label>
+                                <textarea id="tokenization-test-safety-output" rows="5" readonly aria-live="polite" placeholder="Enabled safety check results will appear here."></textarea>
+                            </div>
                         </div>
                         <p id="tokenization-test-status" class="tokenization-test-status" role="status" aria-live="polite"></p>
                     </section>
                 </div>
                 <section class="section" aria-labelledby="reasons-title">
                     <div class="section-head">
-                        <h2 id="reasons-title">Tokenizations by type</h2>
+                        <h2 id="reasons-title">PII/PHI detections by type</h2>
                     </div>
                     <ul id="reason-list" class="reason-list"></ul>
                     <div class="latest">
@@ -1163,16 +1427,19 @@ UI_PAGE = r"""<!doctype html>
         const resetCountersStatus = document.querySelector("#reset-counters-status");
         const settingsContainer = document.querySelector("#pii-settings");
         const labelSettingsContainer = document.querySelector("#gliner2-label-settings");
+        const safetySettingsContainer = document.querySelector("#safety-check-settings");
         const configNote = document.querySelector("#config-note");
         const labelConfigNote = document.querySelector("#label-config-note");
+        const safetyConfigNote = document.querySelector("#safety-config-note");
         const floatingSaveButton = document.querySelector("#floating-save-button");
-        const configNotes = [configNote, labelConfigNote];
+        const configNotes = [configNote, labelConfigNote, safetyConfigNote];
         const themeToggle = document.querySelector("#theme-toggle");
         const modelsCheckStatus = document.querySelector("#models-check-status");
         const modelsCheckMessage = document.querySelector("#models-check-message");
         const modelsCheckDots = document.querySelector("#models-check-dots");
         const tokenizationTestInput = document.querySelector("#tokenization-test-input");
         const tokenizationTestOutput = document.querySelector("#tokenization-test-output");
+        const tokenizationTestSafetyOutput = document.querySelector("#tokenization-test-safety-output");
         const tokenizationTestStatus = document.querySelector("#tokenization-test-status");
         const proxyUrl = new URL(window.location.href);
         proxyUrl.pathname = proxyUrl.pathname.replace(/\/+$/, "") + "/v1";
@@ -1208,7 +1475,11 @@ UI_PAGE = r"""<!doctype html>
             setConfigNote("");
         }
 
-        for (const container of [settingsContainer, labelSettingsContainer]) {
+        for (const container of [
+            settingsContainer,
+            labelSettingsContainer,
+            safetySettingsContainer,
+        ]) {
             container.addEventListener("input", (event) => {
                 if (event.target.matches("input:not([type=checkbox]), textarea")) {
                     markSettingsDirty();
@@ -1427,6 +1698,47 @@ UI_PAGE = r"""<!doctype html>
             }
         }
 
+        const safetyCheckTitles = {
+            prompt_safety: "Prompt safety",
+            prompt_toxicity: "Prompt toxicity",
+            jailbreak_detection: "Jailbreak detection",
+            response_safety: "Response safety",
+            response_toxicity: "Response toxicity",
+            response_refusal: "Response refusal",
+        };
+
+        function renderSafetyChecks(config) {
+            safetySettingsContainer.replaceChildren();
+            const checks = config.safety_checks && typeof config.safety_checks === "object"
+                && !Array.isArray(config.safety_checks)
+                ? config.safety_checks
+                : {};
+            for (const [key, title] of Object.entries(safetyCheckTitles)) {
+                const entry = checks[key] && typeof checks[key] === "object"
+                    && !Array.isArray(checks[key])
+                    ? checks[key]
+                    : { enabled: true };
+                const row = document.createElement("article");
+                row.className = "pii-row";
+                row.dataset.configKey = key;
+                const header = document.createElement("div");
+                header.className = "pii-row-head";
+                const heading = document.createElement("h3");
+                heading.className = "pii-title";
+                heading.textContent = title;
+                const enabledLabel = document.createElement("label");
+                enabledLabel.className = "enabled-toggle";
+                const enabled = document.createElement("input");
+                enabled.type = "checkbox";
+                enabled.checked = entry.enabled === true;
+                enabled.dataset.setting = "enabled";
+                enabledLabel.append(enabled, document.createTextNode("Enabled"));
+                header.append(heading, enabledLabel);
+                row.append(header);
+                safetySettingsContainer.append(row);
+            }
+        }
+
         function appendEmptyGliner2Labels() {
             const empty = document.createElement("p");
             empty.className = "empty-settings";
@@ -1522,8 +1834,8 @@ UI_PAGE = r"""<!doctype html>
             reasonList.replaceChildren();
             const entries = Object.entries(stats.reasons).sort((a, b) => b[1] - a[1]);
             if (!entries.length) {
-                const item = document.createElement("li");
-                item.textContent = "No tokenizations recorded";
+                    const item = document.createElement("li");
+                    item.textContent = "No PII/PHI detections recorded";
                 reasonList.append(item);
             }
             for (const [reason, count] of entries) {
@@ -1584,6 +1896,7 @@ UI_PAGE = r"""<!doctype html>
                 loadedConfig = config;
                 renderSettings(loadedConfig);
                 renderGliner2Labels(loadedConfig);
+                renderSafetyChecks(loadedConfig);
                 document.querySelector("#vllm-base-url").value = config.VLLM_BASE_URL || "";
                 document.querySelector("#vllm-api-key").value = config.VLLM_API_KEY || "";
                 document.querySelector("#proxy-api-key-preview").textContent = config.PROXY_API_KEY_PREVIEW || "Not configured";
@@ -1628,6 +1941,10 @@ UI_PAGE = r"""<!doctype html>
                     || Array.isArray(config.gliner2_labels)) {
                     config.gliner2_labels = {};
                 }
+                if (!config.safety_checks || typeof config.safety_checks !== "object"
+                    || Array.isArray(config.safety_checks)) {
+                    config.safety_checks = {};
+                }
                 const baseUrlValue = normalizeVllmBaseUrl(document.querySelector("#vllm-base-url").value);
                 const apiKeyValue = document.querySelector("#vllm-api-key").value.trim();
                 if (!apiKeyValue) throw new Error("vLLM API Key cannot be empty.");
@@ -1644,6 +1961,12 @@ UI_PAGE = r"""<!doctype html>
                     const entry = config.gliner2_labels[row.dataset.configKey];
                     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
                     entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
+                }
+                for (const row of safetySettingsContainer.querySelectorAll(".pii-row")) {
+                    const key = row.dataset.configKey;
+                    config.safety_checks[key] = {
+                        enabled: row.querySelector('[data-setting="enabled"]').checked,
+                    };
                 }
                 await requestJson("/api/ui/config", {
                     method: "PUT",
@@ -1672,6 +1995,10 @@ UI_PAGE = r"""<!doctype html>
                 || Array.isArray(config.gliner2_labels)) {
                 config.gliner2_labels = {};
             }
+            if (!config.safety_checks || typeof config.safety_checks !== "object"
+                || Array.isArray(config.safety_checks)) {
+                config.safety_checks = {};
+            }
             for (const row of settingsContainer.querySelectorAll(".pii-row")) {
                 const entry = config.checks[row.dataset.configKey];
                 if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
@@ -1684,6 +2011,11 @@ UI_PAGE = r"""<!doctype html>
                 if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
                 entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
             }
+            for (const row of safetySettingsContainer.querySelectorAll(".pii-row")) {
+                config.safety_checks[row.dataset.configKey] = {
+                    enabled: row.querySelector('[data-setting="enabled"]').checked,
+                };
+            }
             return config;
         }
 
@@ -1691,6 +2023,7 @@ UI_PAGE = r"""<!doctype html>
         tokenizationTestInput.addEventListener("input", () => {
             tokenizationTestRevision += 1;
             tokenizationTestOutput.value = "";
+            tokenizationTestSafetyOutput.value = "";
             tokenizationTestStatus.textContent = "";
             tokenizationTestStatus.dataset.state = "";
         });
@@ -1698,13 +2031,14 @@ UI_PAGE = r"""<!doctype html>
             const text = tokenizationTestInput.value;
             const revision = ++tokenizationTestRevision;
             tokenizationTestOutput.value = "";
+            tokenizationTestSafetyOutput.value = "";
             tokenizationTestStatus.textContent = "";
             tokenizationTestStatus.dataset.state = "";
             if (!text) return;
 
             try {
                 const startedAt = performance.now();
-                tokenizationTestStatus.textContent = "Tokenizing sample...";
+                tokenizationTestStatus.textContent = "Running PII and safety checks...";
                 const config = getCurrentTokenizationSettings();
                 const result = await requestJson("/api/ui/tokenize-test", {
                     method: "POST",
@@ -1713,10 +2047,19 @@ UI_PAGE = r"""<!doctype html>
                         text,
                         checks: config.checks,
                         gliner2_labels: config.gliner2_labels,
+                        safety_checks: config.safety_checks,
                     }),
                 });
                 if (revision !== tokenizationTestRevision) return;
                 tokenizationTestOutput.value = result.tokenized;
+                const safetyResults = result.safety || {};
+                const hasEnabledSafetyChecks = Object.values(config.safety_checks)
+                    .some((check) => check.enabled);
+                tokenizationTestSafetyOutput.value = Object.keys(safetyResults).length
+                    ? JSON.stringify(safetyResults, null, 2)
+                    : hasEnabledSafetyChecks
+                        ? "No classifications returned."
+                        : "No enabled safety checks.";
                 const elapsedSeconds = (performance.now() - startedAt) / 1000;
                 tokenizationTestStatus.textContent =
                     `Preview complete. Test took ${elapsedSeconds.toFixed(2)} seconds.`;
@@ -2373,7 +2716,8 @@ async def check_vllm_models(request: Request):
 
 @app.put("/api/ui/config")
 async def put_ui_config(request: Request):
-    global VLLM_BASE_URL, VLLM_API_KEY, ACTIVE_REDACTION_CHECKS, ACTIVE_GLINER2_LABELS
+    global VLLM_BASE_URL, VLLM_API_KEY, ACTIVE_REDACTION_CHECKS
+    global ACTIVE_GLINER2_LABELS, ACTIVE_SAFETY_CHECKS
 
     check_ui_auth(request)
     body = await read_request_body_limited(request, 256 * 1024)
@@ -2407,6 +2751,7 @@ async def put_ui_config(request: Request):
     try:
         redaction_checks = compile_redaction_checks(config)
         gliner2_labels = compile_gliner2_labels(config)
+        safety_checks = compile_safety_checks(config)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     save_ui_config(config)
@@ -2414,6 +2759,7 @@ async def put_ui_config(request: Request):
     VLLM_API_KEY = api_key
     ACTIVE_REDACTION_CHECKS = redaction_checks
     ACTIVE_GLINER2_LABELS = gliner2_labels
+    ACTIVE_SAFETY_CHECKS = safety_checks
     return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
 
@@ -2445,6 +2791,11 @@ async def tokenize_test(request: Request):
     try:
         redaction_checks = compile_redaction_checks(config)
         gliner2_labels = compile_gliner2_labels(config)
+        safety_checks = (
+            compile_safety_checks({"safety_checks": payload["safety_checks"]})
+            if "safety_checks" in payload
+            else {}
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2454,7 +2805,16 @@ async def tokenize_test(request: Request):
         redaction_checks=redaction_checks,
         gliner2_labels=gliner2_labels,
     )
-    return JSONResponse({"tokenized": tokenized}, headers={"Cache-Control": "no-store"})
+    safety_results = moderate_safety_text(
+        text, safety_checks, PROMPT_SAFETY_TASKS, "prompt"
+    )
+    safety_results.update(
+        moderate_safety_text(text, safety_checks, RESPONSE_SAFETY_TASKS, "response")
+    )
+    return JSONResponse(
+        {"tokenized": tokenized, "safety": safety_results},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.put("/api/ui/proxy-key")
@@ -2508,7 +2868,16 @@ async def get_ui_stats(request: Request):
                         latest = None
                         continue
                     count = int(record.get("count", 0))
-                    totals[record.get("direction", "unknown")] += count
+                    direction = record.get("direction")
+                    if record.get("event") == "pii_detection":
+                        if direction not in {"inbound", "outbound"}:
+                            continue
+                    elif record.get("event") is None and direction == "inbound":
+                        # Older logs used inbound for request tokenizations.
+                        direction = "outbound"
+                    else:
+                        continue
+                    totals[direction] += count
                     reasons[record.get("reason", "unknown")] += count
                     latest = record.get("timestamp") or latest
                 except (json.JSONDecodeError, TypeError, ValueError):
@@ -2517,7 +2886,7 @@ async def get_ui_stats(request: Request):
         pass
     return JSONResponse(
         {
-            "redactions": sum(totals.values()),
+            "redactions": totals["inbound"] + totals["outbound"],
             "inbound": totals["inbound"],
             "outbound": totals["outbound"],
             "reasons": dict(reasons),
@@ -2554,7 +2923,12 @@ def sse_encode(event: dict) -> bytes:
     ).encode("utf-8")
 
 
-async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVault):
+async def stream_chat_completion(
+    upstream: httpx.Response,
+    token_vault: TokenVault,
+    prompt_text: str = "",
+    safety_checks: Dict[str, Any] | None = None,
+):
     """
     Restore tokens incrementally while preserving OpenAI-style SSE chunks.
 
@@ -2565,7 +2939,9 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
     """
     pending_text: Dict[Tuple[int, str], str] = {}
     pending_tool_args: Dict[Tuple[int, int], str] = {}
-    stream_counts = Counter()
+    response_texts: Dict[int, str] = {}
+    response_tool_args: Dict[Tuple[int, int], str] = {}
+    moderated_choices = set()
     carry = b""
     metadata: Dict[str, Any] = {}
     done_seen = False
@@ -2586,8 +2962,7 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
         # Emit buffered text for this choice.
         for (idx, field), tail in list(pending_text.items()):
             if idx == choice_index and tail:
-                safe, counts = token_vault.restore_text(tail)
-                stream_counts.update(counts)
+                safe, _ = token_vault.restore_text(tail)
                 pending_text[(idx, field)] = ""
                 if safe:
                     yield sse_encode(make_chunk(idx, {field: safe}))
@@ -2595,8 +2970,7 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
         # Emit complete, restored tool arguments before the finish_reason chunk.
         for (idx, tool_index), arguments in list(pending_tool_args.items()):
             if idx == choice_index and arguments:
-                safe, counts = token_vault.restore_text(arguments)
-                stream_counts.update(counts)
+                safe, _ = token_vault.restore_text(arguments)
                 pending_tool_args[(idx, tool_index)] = ""
                 yield sse_encode(
                     make_chunk(
@@ -2621,6 +2995,31 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
             async for output in flush_choice(idx):
                 yield output
 
+    def moderate_completed_responses():
+        choice_indexes = set(response_texts) | {
+            choice_index for choice_index, _tool_index in response_tool_args
+        }
+        for choice_index in choice_indexes:
+            if choice_index in moderated_choices:
+                continue
+            response_text = response_texts.get(choice_index, "")
+            audit_response_pii(response_text)
+            for (
+                tool_choice_index,
+                _tool_index,
+            ), arguments in response_tool_args.items():
+                if tool_choice_index == choice_index:
+                    audit_response_pii(arguments)
+            moderate_safety_text(
+                response_text,
+                ACTIVE_SAFETY_CHECKS if safety_checks is None else safety_checks,
+                RESPONSE_SAFETY_TASKS,
+                "response",
+                prompt_text,
+                choice_index,
+            )
+            moderated_choices.add(choice_index)
+
     async def handle_raw_event(raw_event: bytes):
         nonlocal metadata, done_seen
 
@@ -2636,10 +3035,9 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
 
         data = b"\n".join(data_lines).decode("utf-8", errors="replace")
         if data.strip() == "[DONE]":
+            moderate_completed_responses()
             async for output in flush_all():
                 yield output
-            audit_redactions("outbound", stream_counts)
-            stream_counts.clear()
             done_seen = True
             yield b"data: [DONE]\n\n"
             return
@@ -2647,8 +3045,7 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
         try:
             event = json.loads(data)
         except json.JSONDecodeError:
-            safe, counts = token_vault.restore_text(data)
-            stream_counts.update(counts)
+            safe, _ = token_vault.restore_text(data)
             yield (
                 b"data: "
                 + json.dumps(safe, ensure_ascii=False).encode("utf-8")
@@ -2657,8 +3054,7 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
             return
 
         if not isinstance(event, dict):
-            safe, counts = restore_json(event, token_vault)
-            stream_counts.update(counts)
+            safe, _ = restore_json(event, token_vault)
             yield sse_encode({"data": safe})
             return
 
@@ -2676,6 +3072,12 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
             if not isinstance(delta, dict):
                 delta = {}
                 choice["delta"] = delta
+
+            fragment = delta.get("content")
+            if isinstance(fragment, str) and fragment:
+                response_texts[choice_index] = (
+                    response_texts.get(choice_index, "") + fragment
+                )
 
             # Hold back the trailing portion of text to catch PII split
             # across adjacent upstream events.
@@ -2695,8 +3097,7 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
                         cutoff = boundary + 1 if boundary >= 0 else 0
 
                     stable, tail = combined[:cutoff], combined[cutoff:]
-                    safe, counts = token_vault.restore_text(stable)
-                    stream_counts.update(counts)
+                    safe, _ = token_vault.restore_text(stable)
                     pending_text[key] = tail
 
                     if safe:
@@ -2723,6 +3124,9 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
                             pending_tool_args[key] = (
                                 pending_tool_args.get(key, "") + fragment
                             )
+                            response_tool_args[key] = (
+                                response_tool_args.get(key, "") + fragment
+                            )
                         if function_copy:
                             tool_copy["function"] = function_copy
                         else:
@@ -2744,8 +3148,7 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
                 async for output in flush_choice(choice_index):
                     yield output
 
-        event, counts = restore_json(event, token_vault)
-        stream_counts.update(counts)
+        event, _ = restore_json(event, token_vault)
         # Forward the event with restored stable text and buffered tool arguments.
         yield sse_encode(event)
 
@@ -2763,9 +3166,9 @@ async def stream_chat_completion(upstream: httpx.Response, token_vault: TokenVau
 
     # Flush remaining text/tool arguments if upstream closed without [DONE].
     if not done_seen:
+        moderate_completed_responses()
         async for output in flush_all():
             yield output
-        audit_redactions("outbound", stream_counts)
 
 
 # ---------------------------------------------------------------------------
@@ -2793,10 +3196,14 @@ async def proxy_v1(
     body_bytes = await request.body()
     outgoing_body = body_bytes
     inbound_counts = Counter()
+    prompt_text = ""
+    safety_checks = ACTIVE_SAFETY_CHECKS
 
     if analyze_pii and body_bytes:
         try:
             payload = json.loads(body_bytes)
+            print(safety_checks)
+            prompt_text = moderate_prompt(payload, safety_checks)
             payload, inbound_counts = tokenize_chat_messages(payload, token_vault)
             outgoing_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -2805,7 +3212,7 @@ async def proxy_v1(
             )
 
     if analyze_pii:
-        audit_redactions("inbound", inbound_counts)
+        audit_redactions("outbound", inbound_counts)
 
     target_url = f"{VLLM_BASE_URL}/{api_path}"
     if request.url.query:
@@ -2863,8 +3270,7 @@ async def proxy_v1(
 
             try:
                 error_payload = json.loads(error_body)
-                safe_payload, counts = restore_json(error_payload, token_vault)
-                audit_redactions("outbound", counts)
+                safe_payload, _ = restore_json(error_payload, token_vault)
 
                 client_response = JSONResponse(
                     status_code=upstream.status_code, content=safe_payload
@@ -2876,8 +3282,7 @@ async def proxy_v1(
                 # Return raw bytes as text/plain only if it decodes cleanly; otherwise return bytes.
                 try:
                     text = error_body.decode("utf-8")  # no replace
-                    safe_text, counts = token_vault.restore_text(text)
-                    audit_redactions("outbound", counts)
+                    safe_text, _ = token_vault.restore_text(text)
                     client_response = Response(
                         content=safe_text,
                         status_code=upstream.status_code,
@@ -2922,7 +3327,12 @@ async def proxy_v1(
 
             async def event_generator():
                 try:
-                    async for item in stream_chat_completion(upstream, token_vault):
+                    async for item in stream_chat_completion(
+                        upstream,
+                        token_vault,
+                        prompt_text,
+                        safety_checks,
+                    ):
                         debug_log_client_response(item)
                         yield item
                 except httpx.TimeoutException:
@@ -2988,8 +3398,8 @@ async def proxy_v1(
                     )
                     debug_log_client_response(client_response.body)
                     return client_response
-                restored_text, counts = token_vault.restore_text(response_text)
-                audit_redactions("outbound", counts)
+                audit_response_pii(response_text)
+                restored_text, _ = token_vault.restore_text(response_text)
                 client_response = Response(
                     content=restored_text,
                     status_code=response_status,
@@ -3007,8 +3417,9 @@ async def proxy_v1(
             debug_log_client_response(client_response.body)
             return client_response
 
-        safe_payload, counts = restore_json(response_payload, token_vault)
-        audit_redactions("outbound", counts)
+        audit_response_pii_payload(response_payload)
+        moderate_response_payload(response_payload, prompt_text, safety_checks)
+        safe_payload, _ = restore_json(response_payload, token_vault)
         client_response = JSONResponse(
             status_code=response_status,
             content=safe_payload,
