@@ -167,9 +167,9 @@
       "enabled": true
     }
   },
-  "VLLM_BASE_URL": "http://192.168.1.19:1234/v1",
+  "VLLM_BASE_URL": "https://api.runpod.ai/v2/XXXXXXXXXXXXXX/openai/v1",
   "VLLM_API_KEY": "",
   "PROXY_API_KEY": "",
-  "DEBUG_LOG_DOWNSTREAM_REQUESTS": true,
+  "DEBUG_LOG_DOWNSTREAM_REQUESTS": false,
   "DEBUG_LOG_CLIENT_RESPONSES": false
 }

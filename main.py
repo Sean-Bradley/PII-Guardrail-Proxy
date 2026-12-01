@@ -239,19 +239,10 @@ startup_config = {
     "STREAM_HOLD_BACK": STREAM_HOLD_BACK,
 }
 
-# startup_config_hash = hashlib.sha256(
-#    json.dumps(startup_config, sort_keys=True, separators=(",", ":")).encode("utf-8")
-# ).hexdigest()
-# print(f"Startup configuration SHA-256: {startup_config_hash}")
-
-if not PROXY_API_KEY or PROXY_API_KEY == "change-me":
+if PROXY_API_KEY == "change-me":
     raise RuntimeError(
-        "Set a strong PROXY_API_KEY in ui-config.json or the environment."
+        "Replace the default PROXY_API_KEY in ui-config.json or the environment."
     )
-if not VLLM_API_KEY:
-    raise RuntimeError("Set VLLM_API_KEY in ui-config.json or the environment.")
-
-
 # ---------------------------------------------------------------------------
 # Audit log: deliberately records metadata only, never matched values.
 # ---------------------------------------------------------------------------
@@ -770,6 +761,11 @@ app.add_middleware(
 
 
 def check_proxy_auth(authorization: str | None) -> None:
+    if not PROXY_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Proxy API key is not configured. Generate and save a key in the PII Guardrail.",
+        )
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
             status_code=401,
@@ -953,7 +949,8 @@ def upstream_headers(incoming_headers) -> Dict[str, str]:
         "accept-encoding",
     }
     headers = {k: v for k, v in incoming_headers.items() if k.lower() not in excluded}
-    headers["Authorization"] = f"Bearer {VLLM_API_KEY}"
+    if VLLM_API_KEY:
+        headers["Authorization"] = f"Bearer {VLLM_API_KEY}"
     headers["Accept-Encoding"] = "identity"
     return headers
 
@@ -1134,6 +1131,8 @@ UI_PAGE = r"""<!doctype html>
         @media (prefers-reduced-motion: reduce) { .progress-dots i { animation: none; opacity: 1; } }
         .settings-group + .settings-group { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line); }
         .settings-group-title { margin: 0 0 12px; color: var(--muted); font-size: 12px; font-weight: 750; }
+        .proxy-key-warning { margin: 0 0 10px; color: var(--error); font-size: 13px; font-weight: 650; }
+        .proxy-key-warning[hidden] { display: none; }
         .proxy-key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; max-width: 640px; }
         .proxy-key-preview { overflow: hidden; color: var(--ink); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; text-overflow: ellipsis; }
         .proxy-url-value { display: block; overflow-wrap: anywhere; color: var(--ink); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; }
@@ -1268,8 +1267,8 @@ UI_PAGE = r"""<!doctype html>
                                         <p id="models-check-status" class="models-check-status" role="status" aria-live="polite"><span id="models-check-message"></span><span id="models-check-dots" class="progress-dots" hidden aria-hidden="true"><i></i><i></i><i></i></span></p>
                                     </div>
                                     <div class="setting-field">
-                                        <label for="vllm-api-key">vLLM API Key</label>
-                                        <input id="vllm-api-key" type="password" autocomplete="new-password" required>
+                                        <label for="vllm-api-key">vLLM API Key (optional)</label>
+                                        <input id="vllm-api-key" type="password" autocomplete="new-password">
                                     </div>
                                 </div>
                             </div>
@@ -1282,6 +1281,7 @@ UI_PAGE = r"""<!doctype html>
                                     </div>
                                     <div class="setting-field">
                                         <span class="stat-label">Proxy API Key</span>
+                                        <p id="proxy-api-key-warning" class="proxy-key-warning" role="alert" hidden>You must generate and save a new key before the proxy will accept requests.</p>
                                         <div class="proxy-key-row">
                                             <code id="proxy-api-key-preview" class="proxy-key-preview">Loading...</code>
                                             <button id="generate-proxy-key" class="secondary" type="button">Generate new key</button>
@@ -1900,6 +1900,16 @@ UI_PAGE = r"""<!doctype html>
                 document.querySelector("#vllm-base-url").value = config.VLLM_BASE_URL || "";
                 document.querySelector("#vllm-api-key").value = config.VLLM_API_KEY || "";
                 document.querySelector("#proxy-api-key-preview").textContent = config.PROXY_API_KEY_PREVIEW || "Not configured";
+                const proxyKeyMissing = config.PROXY_API_KEY_PREVIEW === "Not configured";
+                const appSettingsContent = document.querySelector("#application-settings-content");
+                const appSettingsToggle = document.querySelector('[aria-controls="application-settings-content"]');
+                document.querySelector("#proxy-api-key-warning").hidden = !proxyKeyMissing;
+                if (proxyKeyMissing) {
+                    appSettingsContent.hidden = false;
+                    appSettingsToggle.setAttribute("aria-expanded", "true");
+                    appSettingsToggle.textContent = "Collapse";
+                    appSettingsToggle.setAttribute("aria-label", "Collapse Application settings");
+                }
                 renderStats(stats);
                 loginView.classList.add("hidden");
                 dashboard.classList.remove("hidden");
@@ -1947,7 +1957,6 @@ UI_PAGE = r"""<!doctype html>
                 }
                 const baseUrlValue = normalizeVllmBaseUrl(document.querySelector("#vllm-base-url").value);
                 const apiKeyValue = document.querySelector("#vllm-api-key").value.trim();
-                if (!apiKeyValue) throw new Error("vLLM API Key cannot be empty.");
                 config.VLLM_BASE_URL = baseUrlValue;
                 config.VLLM_API_KEY = apiKeyValue;
                 for (const row of settingsContainer.querySelectorAll(".pii-row")) {
@@ -2244,7 +2253,6 @@ UI_PAGE = r"""<!doctype html>
             floatingSaveButton.disabled = true;
             try {
                 const baseUrl = normalizeVllmBaseUrl(baseUrlInput.value);
-                if (!apiKey) throw new Error("vLLM API Key cannot be empty.");
                 modelsCheckStatus.dataset.state = "checking";
                 modelsCheckMessage.textContent = "Checking models. The endpoint worker may take a few minutes to initialize";
                 modelsCheckDots.hidden = false;
@@ -2322,6 +2330,7 @@ UI_PAGE = r"""<!doctype html>
                 });
                 document.querySelector("#proxy-api-key-preview").textContent = result.PROXY_API_KEY_PREVIEW;
                 loadedConfig.PROXY_API_KEY_PREVIEW = result.PROXY_API_KEY_PREVIEW;
+                document.querySelector("#proxy-api-key-warning").hidden = true;
                 setConfigNote("New Proxy API Key saved. Update clients to use it.");
                 proxyKeyDialog.close();
             } catch (error) {
@@ -2647,21 +2656,21 @@ async def check_vllm_models(request: Request):
 
     base_url = validate_vllm_base_url(payload.get("VLLM_BASE_URL"))
     api_key = payload.get("VLLM_API_KEY")
-    if not isinstance(api_key, str) or not api_key.strip():
+    if not isinstance(api_key, str):
         raise HTTPException(
-            status_code=400, detail="VLLM_API_KEY must be a non-empty string"
+            status_code=400, detail="VLLM_API_KEY must be a string"
         )
     api_key = api_key.strip()
 
     timeout = httpx.Timeout(UPSTREAM_TIMEOUT, connect=15.0)
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.get(
                 f"{base_url}/models",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Accept": "application/json",
-                },
+                headers=headers,
             )
     except httpx.TimeoutException as exc:
         raise HTTPException(
@@ -2737,9 +2746,9 @@ async def put_ui_config(request: Request):
     base_url = config.get("VLLM_BASE_URL")
     api_key = config.get("VLLM_API_KEY")
     base_url = validate_vllm_base_url(base_url)
-    if not isinstance(api_key, str) or not api_key.strip():
+    if not isinstance(api_key, str):
         raise HTTPException(
-            status_code=400, detail="VLLM_API_KEY must be a non-empty string"
+            status_code=400, detail="VLLM_API_KEY must be a string"
         )
 
     api_key = api_key.strip()
@@ -3202,7 +3211,6 @@ async def proxy_v1(
     if analyze_pii and body_bytes:
         try:
             payload = json.loads(body_bytes)
-            print(safety_checks)
             prompt_text = moderate_prompt(payload, safety_checks)
             payload, inbound_counts = tokenize_chat_messages(payload, token_vault)
             outgoing_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

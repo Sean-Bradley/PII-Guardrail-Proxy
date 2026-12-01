@@ -19,8 +19,8 @@ _startup_config.write_text(
     json.dumps(
         {
             "VLLM_BASE_URL": "http://localhost:8000/v1",
-            "VLLM_API_KEY": "test-upstream-key",
-            "PROXY_API_KEY": "a" * 64,
+            "VLLM_API_KEY": "",
+            "PROXY_API_KEY": "",
             "DEBUG_LOG_DOWNSTREAM_REQUESTS": True,
             "DEBUG_LOG_CLIENT_RESPONSES": False,
             "checks": {},
@@ -71,6 +71,81 @@ class DebugSettingsTests(unittest.TestCase):
 
         self.assertNotIn("DEBUG_LOG_DOWNSTREAM_REQUESTS", config)
         self.assertNotIn("DEBUG_LOG_CLIENT_RESPONSES", config)
+
+    def test_empty_upstream_api_key_is_allowed_and_not_forwarded(self):
+        self.assertEqual(main.VLLM_API_KEY, "")
+        headers = main.upstream_headers({"authorization": "Bearer client-key"})
+        self.assertNotIn("Authorization", headers)
+
+    def test_empty_proxy_api_key_rejects_proxy_requests_with_service_unavailable(self):
+        self.assertEqual(main.PROXY_API_KEY, "")
+        with self.assertRaises(main.HTTPException) as raised:
+            main.check_proxy_auth("Bearer any-token")
+
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertIn("Generate and save a key", raised.exception.detail)
+
+    def test_saving_proxy_key_enables_proxy_authentication(self):
+        class RequestBody:
+            def __init__(self, body):
+                self.body = body
+
+            async def stream(self):
+                yield self.body
+
+        previous_key = main.PROXY_API_KEY
+        previous_auth = main.check_ui_auth
+        self.addCleanup(setattr, main, "PROXY_API_KEY", previous_key)
+        self.addCleanup(setattr, main, "check_ui_auth", previous_auth)
+        main.check_ui_auth = lambda _request: None
+        new_key = "a" * 64
+
+        response = asyncio.run(
+            main.put_ui_proxy_key(
+                RequestBody(
+                    json.dumps({"PROXY_API_KEY": new_key}).encode("utf-8")
+                )
+            )
+        )
+
+        self.assertEqual(response.status_code, 200)
+        main.check_proxy_auth(f"Bearer {new_key}")
+
+    def test_ui_config_accepts_empty_upstream_api_key(self):
+        class RequestBody:
+            def __init__(self, body):
+                self.body = body
+
+            async def stream(self):
+                yield self.body
+
+        previous_values = {
+            name: getattr(main, name)
+            for name in (
+                "VLLM_BASE_URL",
+                "VLLM_API_KEY",
+                "ACTIVE_REDACTION_CHECKS",
+                "ACTIVE_GLINER2_LABELS",
+                "ACTIVE_SAFETY_CHECKS",
+                "check_ui_auth",
+            )
+        }
+        for name, value in previous_values.items():
+            self.addCleanup(setattr, main, name, value)
+        main.check_ui_auth = lambda _request: None
+        payload = {
+            "VLLM_BASE_URL": "http://localhost:8000/v1",
+            "VLLM_API_KEY": "",
+            "checks": {},
+        }
+
+        response = asyncio.run(
+            main.put_ui_config(RequestBody(json.dumps(payload).encode("utf-8")))
+        )
+
+        self.assertEqual(response.status_code, 200)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["VLLM_API_KEY"], "")
 
     def test_ui_save_cannot_change_debug_options(self):
         main.save_ui_config(

@@ -32,9 +32,11 @@ Set its OpenAI-compatible base URL to:
 Set its API key / bearer token to the Proxy API Key configured in the Operations UI.
 
 The proxy authenticates that token, then replaces the Authorization header with the
-`VLLM_API_KEY` from `data/ui-config.json` for upstream requests. The proxy key is also
-stored in `data/ui-config.json`; `PROXY_API_KEY` from the process environment is used
-only as a startup fallback when the JSON value is absent, to support migration.
+`VLLM_API_KEY` from `data/ui-config.json` for upstream requests. `VLLM_API_KEY` is
+optional; when empty, the proxy does not send an upstream Authorization header. The
+proxy key is also stored in `data/ui-config.json`; `PROXY_API_KEY` from the process
+environment is used only as a startup fallback when the JSON value is absent, to
+support migration.
 
 ## Operations UI
 
@@ -43,9 +45,12 @@ separate, strong `UI_ACCESS_KEY` in `.env` or the process environment to unlock 
 The console uses an HttpOnly session cookie that expires after 12 hours. If the key
 is unset, UI API access is disabled.
 
-On first startup, provide a strong `PROXY_API_KEY` in `data/ui-config.json` or keep
-the existing environment variable as a migration fallback. After opening the console,
-save the Proxy API Key from Application settings to persist it in the JSON file.
+If `PROXY_API_KEY` is blank or missing, the application still starts, but proxy
+requests receive HTTP 503 until a key is generated and saved. After unlocking the
+Operations UI, Application settings opens automatically with a warning; select
+**Generate new key** and save it before configuring clients. Otherwise, provide a
+strong `PROXY_API_KEY` in `data/ui-config.json` or use the existing environment
+variable as a migration fallback.
 
 The console shows aggregate tokenization counts from the audit log and provides controls
 for the upstream URL/key, client-facing Proxy API Key, GLiNER2 labels, and regex PII
@@ -67,9 +72,9 @@ docker run -d --name pii-guardrail-proxy --env-file .env \
 
 The vLLM Base URL must end in `/v1` or `/openai/v1` (for example, RunPod's
 `https://api.runpod.ai/v2/<endpoint-id>/openai/v1`). **Check Models** tests the
-`/models` endpoint using the entered bearer token. A cold provider worker may take
-several minutes to respond; a successful check saves the tested URL and key
-automatically.
+`/models` endpoint using the entered bearer token, if provided. A cold provider
+worker may take several minutes to respond; a successful check saves the tested URL
+and key automatically.
 
 Saving settings applies the upstream URL and API keys immediately and persists them
 for future starts. PII check settings take effect immediately and persist for future
