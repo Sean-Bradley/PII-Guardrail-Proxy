@@ -63,8 +63,6 @@ def tokenize_pii(
     token_vault: TokenVault,
     threshold: float = 0.5,
     counts: Counter | None = None,
-    spans: list[Dict[str, Any]] | None = None,
-    source_offsets: list[int] | None = None,
 ) -> str:
     """
     Detect and tokenize PII, safely handling overlapping spans.
@@ -75,6 +73,7 @@ def tokenize_pii(
         return text
 
     detections = []
+    model_labels = {label: {"enabled": True} for label in labels}
 
     chunk_size = 1024
     chunk_overlap = 256
@@ -85,7 +84,7 @@ def tokenize_pii(
         chunk = text[chunk_start : chunk_start + chunk_size]
         result = model.extract_entities(
             chunk,
-            labels,
+            model_labels,
             threshold=threshold,
             include_confidence=True,
             include_spans=True,
@@ -154,7 +153,12 @@ def tokenize_pii(
         )
 
         label = winner["label"]
-        replacement = token_vault.tokenize(original, label)
+        redaction_option = labels[label].get("redaction_option", 0)
+        replacement = (
+            "[REDACTED]"
+            if redaction_option == 0
+            else token_vault.tokenize(original, label)
+        )
         detected_values.setdefault(original, (label, replacement))
 
     alternatives = []
@@ -169,20 +173,6 @@ def tokenize_pii(
         label, replacement = detected_values[match.group(0)]
         if counts is not None:
             counts[label] += 1
-        if spans is not None:
-            start = match.start()
-            end = match.end()
-            spans.append(
-                {
-                    "start": source_offsets[start] if source_offsets else start,
-                    "end": (
-                        source_offsets[end - 1] + 1
-                        if source_offsets
-                        else end
-                    ),
-                    "label": label,
-                }
-            )
         return replacement
 
     return detected_pattern.sub(replace_detected, text)
@@ -301,9 +291,16 @@ def audit_counter_reset() -> None:
 # Configured PII recognizers. This is a practical baseline, not a guarantee
 # of detection.
 # ---------------------------------------------------------------------------
+def get_redaction_option(settings: Dict[str, Any], name: str, kind: str) -> int:
+    option = settings.get("redaction_option", 0)
+    if type(option) is not int or option not in (0, 1):
+        raise ValueError(f"{kind} '{name}' redaction_option must be 0 or 1")
+    return option
+
+
 def compile_redaction_checks(
     config: Dict[str, Any],
-) -> list[Tuple[str, re.Pattern[str]]]:
+) -> list[Tuple[str, re.Pattern[str], int]]:
     checks = config.get("checks")
     if not isinstance(checks, dict):
         return []
@@ -312,6 +309,7 @@ def compile_redaction_checks(
     for key, settings in checks.items():
         if not isinstance(settings, dict):
             continue
+        redaction_option = get_redaction_option(settings, str(key), "PII check")
         if settings.get("enabled") is not True:
             continue
 
@@ -323,7 +321,7 @@ def compile_redaction_checks(
         except re.error as exc:
             raise ValueError(f"Invalid regex for PII check '{key}'") from exc
 
-        compiled_checks.append((str(key), pattern))
+        compiled_checks.append((str(key), pattern, redaction_option))
 
     return compiled_checks
 
@@ -346,9 +344,11 @@ def compile_gliner2_labels(config: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         enabled = settings.get("enabled")
         if not isinstance(enabled, bool):
             raise ValueError(f"GLiNER2 label '{label}' enabled must be a boolean")
+        redaction_option = get_redaction_option(settings, label, "GLiNER2 label")
         if enabled:
             active_labels[label] = {
                 "enabled": True,
+                "redaction_option": redaction_option,
             }
 
     return active_labels
@@ -576,44 +576,18 @@ ATTACHMENT_FILENAME_PATTERN = re.compile(
 def tokenize_text(
     value: str,
     token_vault: TokenVault,
-    redaction_checks: list[Tuple[str, re.Pattern[str]]] | None = None,
+    redaction_checks: list[Tuple[str, re.Pattern[str], int]] | None = None,
     gliner2_labels: Dict[str, Dict[str, Any]] | None = None,
-    spans: list[Dict[str, Any]] | None = None,
 ) -> Tuple[str, Counter]:
     counts = Counter()
-    original_value = value
-    source_offsets = None
 
     def replace_attachment_filename(match: re.Match[str]) -> str:
         counts["attachment_filename"] += 1
-        if spans is not None:
-            spans.append(
-                {
-                    "start": match.start(1),
-                    "end": match.end(1),
-                    "label": "attachment_filename",
-                }
-            )
         return token_vault.tokenize(
             match.group(1), "attachment_filename", reason="attachment_filename"
         )
 
-    if spans is None:
-        value = ATTACHMENT_FILENAME_PATTERN.sub(replace_attachment_filename, value)
-    else:
-        parts = []
-        source_offsets = []
-        cursor = 0
-        for match in ATTACHMENT_FILENAME_PATTERN.finditer(value):
-            parts.append(value[cursor : match.start()])
-            source_offsets.extend(range(cursor, match.start()))
-            replacement = replace_attachment_filename(match)
-            parts.append(replacement)
-            source_offsets.extend([match.start(1)] * len(replacement))
-            cursor = match.end()
-        parts.append(value[cursor:])
-        source_offsets.extend(range(cursor, len(value)))
-        value = "".join(parts)
+    value = ATTACHMENT_FILENAME_PATTERN.sub(replace_attachment_filename, value)
 
     value = tokenize_pii(
         value,
@@ -621,42 +595,24 @@ def tokenize_text(
         ACTIVE_GLINER2_LABELS if gliner2_labels is None else gliner2_labels,
         token_vault,
         counts=counts,
-        spans=spans,
-        source_offsets=source_offsets,
     )
 
     checks = ACTIVE_REDACTION_CHECKS if redaction_checks is None else redaction_checks
-    for check_key, pattern in checks:
-        if spans is not None:
-            for match in pattern.finditer(original_value):
-                if any(
-                    existing["start"] < match.end()
-                    and match.start() < existing["end"]
-                    for existing in spans
-                ):
-                    continue
-                spans.append(
-                    {
-                        "start": match.start(),
-                        "end": match.end(),
-                        "label": check_key,
-                    }
-                )
-
-        def sub(match, reason=check_key, label=check_key.upper()):
+    for check_key, pattern, redaction_option in checks:
+        def sub(
+            match,
+            reason=check_key,
+            label=check_key.upper(),
+            option=redaction_option,
+        ):
             counts[reason] += 1
+            if option == 0:
+                return "[REDACTED]"
             return token_vault.tokenize(match.group(0), label, reason=reason)
 
         value = pattern.sub(sub, value)
 
     return value, counts
-
-
-def audit_response_pii(text: str) -> list[Dict[str, Any]]:
-    spans: list[Dict[str, Any]] = []
-    _, counts = tokenize_text(text, TokenVault(), spans=spans)
-    audit_redactions("inbound", counts)
-    return spans
 
 
 def tokenize_content(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
@@ -766,58 +722,11 @@ def restore_json(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
     return value, total
 
 
-def audit_response_pii_payload(payload: Any) -> list[Dict[str, Any]]:
-    if not isinstance(payload, dict):
-        return []
-    choices = payload.get("choices")
-    if not isinstance(choices, list):
-        return []
-    response_spans = []
-    for choice_index, choice in enumerate(choices):
-        if not isinstance(choice, dict):
-            continue
-        message = choice.get("message")
-        if not isinstance(message, dict):
-            continue
-        response_text = "\n".join(extract_text_segments(message.get("content")))
-        choice_spans = {
-            "index": choice.get("index", choice_index),
-            "content": audit_response_pii(response_text),
-        }
-        tool_calls = message.get("tool_calls")
-        if isinstance(tool_calls, list):
-            tool_spans = []
-            for tool_index, tool_call in enumerate(tool_calls):
-                if not isinstance(tool_call, dict):
-                    continue
-                function = tool_call.get("function")
-                if isinstance(function, dict) and isinstance(
-                    function.get("arguments"), str
-                ):
-                    tool_spans.append(
-                        {
-                            "index": tool_call.get("index", tool_index),
-                            "spans": audit_response_pii(function["arguments"]),
-                        }
-                    )
-            if tool_spans:
-                choice_spans["tool_call_arguments"] = tool_spans
-        response_spans.append(choice_spans)
-    return response_spans
-
-
-def response_texts_for_log(
-    payload: Any, response_spans: list[Dict[str, Any]] | None = None
-) -> Any:
+def response_texts_for_log(payload: Any) -> Any:
     if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list):
         return payload
 
     choices = []
-    spans_by_index = {
-        item["index"]: item
-        for item in response_spans or []
-        if isinstance(item, dict) and "index" in item
-    }
     for choice_index, choice in enumerate(payload["choices"]):
         if not isinstance(choice, dict):
             continue
@@ -829,15 +738,7 @@ def response_texts_for_log(
             "index": choice.get("index", choice_index),
             "content": "\n".join(extract_text_segments(message.get("content"))),
         }
-        choice_spans = spans_by_index.get(logged_choice["index"], {})
-        if choice_spans.get("content"):
-            logged_choice["__pii_guardrail_content_spans"] = choice_spans["content"]
         tool_arguments = []
-        tool_spans_by_index = {
-            item["index"]: item.get("spans", [])
-            for item in choice_spans.get("tool_call_arguments", [])
-            if isinstance(item, dict) and "index" in item
-        }
         tool_calls = message.get("tool_calls")
         if isinstance(tool_calls, list):
             for tool_index, tool_call in enumerate(tool_calls):
@@ -851,11 +752,6 @@ def response_texts_for_log(
                         "index": tool_call.get("index", tool_index),
                         "arguments": function["arguments"],
                     }
-                    spans = tool_spans_by_index.get(
-                        logged_tool_call["index"], []
-                    )
-                    if spans:
-                        logged_tool_call["__pii_guardrail_spans"] = spans
                     tool_arguments.append(logged_tool_call)
         if tool_arguments:
             logged_choice["tool_call_arguments"] = tool_arguments
@@ -1109,8 +1005,6 @@ UI_PAGE = r"""<!doctype html>
             --row: #fcfdfb;
             --divider: #edf0ed;
             --error: #a63c27;
-            --detection-highlight: #ffe08a;
-            --detection-highlight-ink: #3b2b00;
             --panel-shadow: rgba(28, 54, 41, .07);
             --focus-ring: rgba(23, 104, 77, .12);
             font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
@@ -1133,8 +1027,6 @@ UI_PAGE = r"""<!doctype html>
             --row: #1c2721;
             --divider: #344139;
             --error: #ff9a83;
-            --detection-highlight: #66551f;
-            --detection-highlight-ink: #fff3c4;
             --panel-shadow: rgba(0, 0, 0, .22);
             --focus-ring: rgba(98, 187, 145, .2);
         }
@@ -1239,16 +1131,15 @@ UI_PAGE = r"""<!doctype html>
         .dashboard-tabpanel[hidden] { display: none; }
         .dashboard-panel-head { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
         .logs-memory-note { margin: 0; color: var(--muted); font-size: 13px; }
-        .logs-layout { display: grid; grid-template-columns: minmax(220px, .7fr) minmax(0, 1.3fr); gap: 16px; height: min(72vh, 720px); min-height: 420px; }
+        .logs-layout { display: grid; grid-template-columns: minmax(220px, .7fr) minmax(0, 1.3fr); gap: 16px; min-height: 420px; }
         .logs-list-section, .logs-payload-section { display: flex; flex-direction: column; min-height: 0; }
         .logs-list-section { min-width: 0; overflow: hidden; }
         .logs-chat-list { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 7px; overflow-x: hidden; overflow-y: auto; min-width: 0; min-height: 0; margin: 0; padding: 0; list-style: none; }
         .logs-chat-list li { min-width: 0; }
         .logs-chat-item { display: block; width: 100%; max-width: 100%; min-width: 0; overflow: hidden; padding: 11px 12px; color: var(--ink); background: var(--row); border: 1px solid var(--line); border-radius: 5px; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
         .logs-chat-item[aria-pressed="true"] { color: var(--green-dark); border-color: var(--green); }
-        .logs-payload-column { display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; min-height: 0; }
-        .logs-payload { display: block; width: 100%; min-width: 0; min-height: 0; flex: 1; margin: 0; overflow: auto; padding: 12px; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 5px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
-        .logs-payload mark { color: var(--detection-highlight-ink); background: var(--detection-highlight); border-radius: 2px; }
+        .logs-payload-column { display: grid; grid-template-rows: auto auto; gap: 16px; min-height: 0; }
+        .logs-payload { display: block; width: 100%; min-width: 0; height: 220px; min-height: 120px; flex: none; margin: 0; overflow: auto; padding: 12px; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 5px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
         .tokenization-test { margin-top: 16px; }
         .tokenization-test-fields { display: grid; gap: 14px; }
         .tokenization-test-input-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
@@ -1331,7 +1222,7 @@ UI_PAGE = r"""<!doctype html>
         .regex-check-toolbar { display: flex; justify-content: flex-end; margin-bottom: 12px; }
         .setting-field { min-width: 0; }
         .setting-field label { margin-bottom: 6px; font-size: 12px; }
-        .setting-field select { width: 100%; min-height: 41px; padding: 8px 10px; color: var(--ink); background: var(--field); border: 1px solid var(--line-strong); border-radius: 5px; }
+        .setting-field select, .key-dialog select { width: 100%; min-height: 41px; padding: 8px 10px; color: var(--ink); background: var(--field); border: 1px solid var(--line-strong); border-radius: 5px; }
         .setting-field textarea { min-height: 72px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; }
         .empty-settings { margin: 4px 0; color: var(--muted); font-size: 13px; }
         .save-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 12px; }
@@ -1348,7 +1239,7 @@ UI_PAGE = r"""<!doctype html>
             .lock-layout, .content-grid { grid-template-columns: 1fr; gap: 24px; }
             .logs-layout { grid-template-columns: 1fr; height: auto; min-height: 0; }
             .logs-list-section { max-height: 32vh; min-height: 180px; }
-            .logs-payload-column { grid-template-rows: minmax(240px, 1fr) minmax(240px, 1fr); }
+            .logs-payload-column { grid-template-rows: auto auto; }
             .lock-panel { padding: 22px; }
             .dashboard-head { align-items: start; flex-direction: column; }
             .dashboard-overview { grid-template-columns: 1fr; }
@@ -1424,14 +1315,12 @@ UI_PAGE = r"""<!doctype html>
                         <span id="reset-counters-status" class="reset-counters-status" role="status" aria-live="polite"></span>
                     </div>
                     <div class="dashboard-overview">
-                        <div class="stats" aria-label="PII/PHI detection counts">
-                            <div class="stat"><span class="stat-label">Total PII/PHI detections</span><strong id="total-stat" class="stat-value">0</strong><p class="stat-description">Combined request redactions and response detections.</p></div>
+                        <div class="stats" aria-label="Request redaction counts">
                             <div class="stat"><span class="stat-label">Request PII/PHI redactions</span><strong id="outbound-stat" class="stat-value">0</strong><p class="stat-description">Detected and replaced before the request is sent to the endpoint LLM.</p></div>
-                            <div class="stat"><span class="stat-label">Response PII/PHI detections</span><strong id="inbound-stat" class="stat-value">0</strong><p class="stat-description">Configured checks inspect generated response text; detections are logged only, not masked.</p></div>
                         </div>
                         <section id="reasons-panel" class="section" aria-labelledby="reasons-title">
                             <div class="section-head">
-                                <h2 id="reasons-title">PII/PHI detections by type</h2>
+                                <h2 id="reasons-title">Request PII/PHI redactions by type</h2>
                             </div>
                             <ul id="reason-list" class="reason-list"></ul>
                             <div class="latest">
@@ -1581,7 +1470,6 @@ UI_PAGE = r"""<!doctype html>
                             <section class="section logs-payload-section" aria-labelledby="logs-response-title">
                                 <div class="section-head">
                                     <h2 id="logs-response-title">Assembled LLM response before token restoration</h2>
-                                    <p class="section-note">Detected PII/PHI is highlighted.</p>
                                 </div>
                                 <pre id="logs-response-payload" class="logs-payload" aria-label="Assembled response before token restoration">Select a chat to inspect its response payload.</pre>
                             </section>
@@ -1611,6 +1499,11 @@ UI_PAGE = r"""<!doctype html>
                 <input id="regex-check-name" type="text" autocomplete="off" required>
                 <label for="regex-check-pattern">Regex pattern</label>
                 <textarea id="regex-check-pattern" rows="4" required></textarea>
+                <label for="regex-check-redaction-option">Redaction option</label>
+                <select id="regex-check-redaction-option">
+                    <option value="0">Redaction</option>
+                    <option value="1">Pseudonymisation</option>
+                </select>
                 <label class="enabled-toggle" for="regex-check-enabled">
                     <input id="regex-check-enabled" type="checkbox" checked>
                     Enabled
@@ -1627,6 +1520,11 @@ UI_PAGE = r"""<!doctype html>
             <form id="gliner2-label-form">
                 <label for="gliner2-label-name">Label</label>
                 <input id="gliner2-label-name" type="text" autocomplete="off" required>
+                <label for="gliner2-label-redaction-option">Redaction option</label>
+                <select id="gliner2-label-redaction-option">
+                    <option value="0">Redaction</option>
+                    <option value="1">Pseudonymisation</option>
+                </select>
                 <label class="enabled-toggle" for="gliner2-label-enabled">
                     <input id="gliner2-label-enabled" type="checkbox" checked>
                     Enabled
@@ -1680,11 +1578,13 @@ UI_PAGE = r"""<!doctype html>
         const regexCheckForm = document.querySelector("#regex-check-form");
         const regexCheckNameInput = document.querySelector("#regex-check-name");
         const regexCheckPatternInput = document.querySelector("#regex-check-pattern");
+        const regexCheckRedactionOptionInput = document.querySelector("#regex-check-redaction-option");
         const regexCheckEnabledInput = document.querySelector("#regex-check-enabled");
         const regexCheckDialogNote = document.querySelector("#regex-check-dialog-note");
         const gliner2LabelDialog = document.querySelector("#gliner2-label-dialog");
         const gliner2LabelForm = document.querySelector("#gliner2-label-form");
         const gliner2LabelNameInput = document.querySelector("#gliner2-label-name");
+        const gliner2LabelRedactionOptionInput = document.querySelector("#gliner2-label-redaction-option");
         const gliner2LabelEnabledInput = document.querySelector("#gliner2-label-enabled");
         const gliner2LabelDialogNote = document.querySelector("#gliner2-label-dialog-note");
         let loadedConfig = {};
@@ -1799,84 +1699,15 @@ UI_PAGE = r"""<!doctype html>
             logsResponsePayload.replaceChildren();
             if (entry.response === null) {
                 logsResponsePayload.textContent = "No endpoint response captured yet.";
-            } else if (typeof entry.response === "string") {
-                appendJsonString(
-                    logsResponsePayload,
-                    entry.response,
-                    entry.response_spans
-                );
             } else {
                 appendResponseJson(logsResponsePayload, entry.response);
             }
             renderChatLogs();
         }
 
-        function appendJsonString(container, value, spans = []) {
-            const codePoints = Array.from(value);
-            const utf16Offsets = [0];
-            for (const character of codePoints) {
-                utf16Offsets.push(utf16Offsets.at(-1) + character.length);
-            }
-            const ranges = (Array.isArray(spans) ? spans : [])
-                .filter((span) =>
-                    Number.isInteger(span.start)
-                    && Number.isInteger(span.end)
-                    && span.start >= 0
-                    && span.start < span.end
-                    && span.end <= codePoints.length
-                )
-                .map((span) => ({
-                    start: utf16Offsets[span.start],
-                    end: utf16Offsets[span.end],
-                    label: span.label,
-                }))
-                .sort((left, right) => left.start - right.start || left.end - right.end);
-            const merged = [];
-            for (const range of ranges) {
-                const previous = merged.at(-1);
-                if (previous && range.start <= previous.end) {
-                    previous.end = Math.max(previous.end, range.end);
-                    if (range.label && !previous.labels.includes(range.label)) {
-                        previous.labels.push(range.label);
-                    }
-                } else {
-                    merged.push({
-                        start: range.start,
-                        end: range.end,
-                        labels: range.label ? [range.label] : [],
-                    });
-                }
-            }
-
-            container.append(document.createTextNode('"'));
-            let cursor = 0;
-            for (const range of merged) {
-                if (cursor < range.start) {
-                    container.append(document.createTextNode(
-                        JSON.stringify(value.slice(cursor, range.start)).slice(1, -1)
-                    ));
-                }
-                const mark = document.createElement("mark");
-                mark.textContent = JSON.stringify(
-                    value.slice(range.start, range.end)
-                ).slice(1, -1);
-                if (range.labels.length) {
-                    mark.title = `Detected as: ${range.labels.join(", ")}`;
-                }
-                container.append(mark);
-                cursor = range.end;
-            }
-            if (cursor < value.length) {
-                container.append(document.createTextNode(
-                    JSON.stringify(value.slice(cursor)).slice(1, -1)
-                ));
-            }
-            container.append(document.createTextNode('"'));
-        }
-
-        function appendResponseJson(container, value, depth = 0, spans = []) {
+        function appendResponseJson(container, value, depth = 0) {
             if (typeof value === "string") {
-                appendJsonString(container, value, spans);
+                container.append(document.createTextNode(JSON.stringify(value)));
                 return;
             }
             if (value === null || typeof value !== "object") {
@@ -1886,9 +1717,7 @@ UI_PAGE = r"""<!doctype html>
 
             const entries = Array.isArray(value)
                 ? value.map((item, index) => [index, item])
-                : Object.entries(value).filter(
-                    ([key]) => !key.startsWith("__pii_guardrail_")
-                );
+                : Object.entries(value);
             const isArray = Array.isArray(value);
             const opening = isArray ? "[" : "{";
             const closing = isArray ? "]" : "}";
@@ -1904,12 +1733,7 @@ UI_PAGE = r"""<!doctype html>
                         JSON.stringify(key) + ": "
                     ));
                 }
-                const childSpans = !isArray && key === "content"
-                    ? value.__pii_guardrail_content_spans
-                    : !isArray && key === "arguments"
-                        ? value.__pii_guardrail_spans
-                        : [];
-                appendResponseJson(container, item, depth + 1, childSpans);
+                appendResponseJson(container, item, depth + 1);
                 container.append(document.createTextNode(
                     index < entries.length - 1 ? ",\n" : "\n"
                 ));
@@ -2022,6 +1846,22 @@ UI_PAGE = r"""<!doctype html>
             return field;
         }
 
+        function createRedactionOptionSelect(value) {
+            const select = document.createElement("select");
+            select.dataset.setting = "redaction_option";
+            for (const [optionValue, label] of [
+                ["0", "Redaction"],
+                ["1", "Pseudonymisation"],
+            ]) {
+                const option = document.createElement("option");
+                option.value = optionValue;
+                option.textContent = label;
+                select.append(option);
+            }
+            select.value = String(value ?? 0);
+            return select;
+        }
+
         function createRegexCheckRow(key, entry) {
             const row = document.createElement("article");
             row.className = "pii-row";
@@ -2114,6 +1954,13 @@ UI_PAGE = r"""<!doctype html>
             regex.value = entry.regex == null ? "" : String(entry.regex);
             regex.dataset.setting = "regex";
             appendSettingField(fields, "Regex pattern", regex, "regex-" + (++regexCheckFieldId));
+            const redactionOption = createRedactionOptionSelect(entry.redaction_option);
+            appendSettingField(
+                fields,
+                "Redaction option",
+                redactionOption,
+                "regex-redaction-option-" + (++regexCheckFieldId)
+            );
 
             row.append(header, fields);
             return row;
@@ -2284,13 +2131,20 @@ UI_PAGE = r"""<!doctype html>
             });
             actions.append(enabledLabel, deleteButton);
             header.append(title, actions);
-            row.append(header);
+            const fields = document.createElement("div");
+            fields.className = "pii-fields";
+            const redactionOption = createRedactionOptionSelect(entry.redaction_option);
+            appendSettingField(
+                fields,
+                "Redaction option",
+                redactionOption,
+                "gliner2-redaction-option-" + (++regexCheckFieldId)
+            );
+            row.append(header, fields);
             return row;
         }
 
         function renderStats(stats) {
-            document.querySelector("#total-stat").textContent = stats.redactions.toLocaleString();
-            document.querySelector("#inbound-stat").textContent = stats.inbound.toLocaleString();
             document.querySelector("#outbound-stat").textContent = stats.outbound.toLocaleString();
             const reasonList = document.querySelector("#reason-list");
             reasonList.replaceChildren();
@@ -2425,11 +2279,17 @@ UI_PAGE = r"""<!doctype html>
                     entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
                     const regexValue = row.querySelector('[data-setting="regex"]').value;
                     entry.regex = regexValue === "" ? null : regexValue;
+                    entry.redaction_option = Number(
+                        row.querySelector('[data-setting="redaction_option"]').value
+                    );
                 }
                 for (const row of labelSettingsContainer.querySelectorAll(".pii-row")) {
                     const entry = config.gliner2_labels[row.dataset.configKey];
                     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
                     entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
+                    entry.redaction_option = Number(
+                        row.querySelector('[data-setting="redaction_option"]').value
+                    );
                 }
                 for (const row of safetySettingsContainer.querySelectorAll(".pii-row")) {
                     const key = row.dataset.configKey;
@@ -2474,11 +2334,17 @@ UI_PAGE = r"""<!doctype html>
                 entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
                 const regexValue = row.querySelector('[data-setting="regex"]').value;
                 entry.regex = regexValue === "" ? null : regexValue;
+                entry.redaction_option = Number(
+                    row.querySelector('[data-setting="redaction_option"]').value
+                );
             }
             for (const row of labelSettingsContainer.querySelectorAll(".pii-row")) {
                 const entry = config.gliner2_labels[row.dataset.configKey];
                 if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
                 entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
+                entry.redaction_option = Number(
+                    row.querySelector('[data-setting="redaction_option"]').value
+                );
             }
             for (const row of safetySettingsContainer.querySelectorAll(".pii-row")) {
                 config.safety_checks[row.dataset.configKey] = {
@@ -2590,6 +2456,7 @@ UI_PAGE = r"""<!doctype html>
             const entry = {
                 enabled: regexCheckEnabledInput.checked,
                 regex: pattern,
+                redaction_option: Number(regexCheckRedactionOptionInput.value),
             };
             const submitButton = regexCheckForm.querySelector('button[type="submit"]');
             submitButton.disabled = true;
@@ -2661,7 +2528,10 @@ UI_PAGE = r"""<!doctype html>
                 return;
             }
 
-            const entry = { enabled: gliner2LabelEnabledInput.checked };
+            const entry = {
+                enabled: gliner2LabelEnabledInput.checked,
+                redaction_option: Number(gliner2LabelRedactionOptionInput.value),
+            };
             const submitButton = gliner2LabelForm.querySelector('button[type="submit"]');
             submitButton.disabled = true;
             try {
@@ -2972,7 +2842,11 @@ async def add_ui_regex_check(request: Request):
             status_code=409, detail="A regex check with that name already exists"
         )
 
-    checks[name] = {"enabled": enabled, "regex": regex_value}
+    checks[name] = {
+        "enabled": enabled,
+        "regex": regex_value,
+        "redaction_option": payload.get("redaction_option", 0),
+    }
     config["checks"] = checks
     try:
         redaction_checks = compile_redaction_checks(config)
@@ -3072,7 +2946,10 @@ async def add_ui_gliner2_label(request: Request):
             status_code=409, detail="A GLiNER2 label with that name already exists"
         )
 
-    labels[name] = {"enabled": enabled}
+    labels[name] = {
+        "enabled": enabled,
+        "redaction_option": payload.get("redaction_option", 0),
+    }
     config["gliner2_labels"] = labels
     try:
         active_labels = compile_gliner2_labels(config)
@@ -3411,7 +3288,7 @@ async def get_ui_stats(request: Request):
                     count = int(record.get("count", 0))
                     direction = record.get("direction")
                     if record.get("event") == "pii_detection":
-                        if direction not in {"inbound", "outbound"}:
+                        if direction != "outbound":
                             continue
                     elif record.get("event") is None and direction == "inbound":
                         # Older logs used inbound for request tokenizations.
@@ -3427,8 +3304,6 @@ async def get_ui_stats(request: Request):
         pass
     return JSONResponse(
         {
-            "redactions": totals["inbound"] + totals["outbound"],
-            "inbound": totals["inbound"],
             "outbound": totals["outbound"],
             "reasons": dict(reasons),
             "latest": latest,
@@ -3568,24 +3443,6 @@ async def stream_chat_completion(
             if choice_index in moderated_choices:
                 continue
             response_text = response_texts.get(choice_index, "")
-            content_spans = audit_response_pii(response_text)
-            tool_spans = {}
-            for (
-                tool_choice_index,
-                tool_index,
-            ), arguments in response_tool_args.items():
-                if tool_choice_index == choice_index:
-                    tool_spans[tool_index] = audit_response_pii(arguments)
-            if response_capture is not None:
-                for choice in response_capture.get("choices", []):
-                    if choice.get("index") != choice_index:
-                        continue
-                    if content_spans:
-                        choice["__pii_guardrail_content_spans"] = content_spans
-                    for tool_call in choice.get("tool_call_arguments", []):
-                        spans = tool_spans.get(tool_call.get("index"), [])
-                        if spans:
-                            tool_call["__pii_guardrail_spans"] = spans
             moderate_safety_text(
                 response_text,
                 ACTIVE_SAFETY_CHECKS if safety_checks is None else safety_checks,
@@ -3681,7 +3538,7 @@ async def stream_chat_completion(
                     response_texts.get(choice_index, "") + fragment
                 )
 
-            # Hold back the trailing portion of text to catch PII split
+            # Hold back the trailing portion of text to catch tokens split
             # across adjacent upstream events.
             for field in ("content", "reasoning_content"):
                 fragment = delta.get(field)
@@ -4022,11 +3879,6 @@ async def proxy_v1(
                 if chat_log_entry is not None:
                     chat_log_entry["response"] = response_text
                     mark_chat_logs_changed()
-                    chat_log_entry["response_spans"] = audit_response_pii(
-                        response_text
-                    )
-                else:
-                    audit_response_pii(response_text)
                 restored_text, _ = token_vault.restore_text(response_text)
                 client_response = Response(
                     content=restored_text,
@@ -4046,11 +3898,8 @@ async def proxy_v1(
             )
             return client_response
 
-        response_spans = audit_response_pii_payload(response_payload)
         if chat_log_entry is not None:
-            chat_log_entry["response"] = response_texts_for_log(
-                response_payload, response_spans
-            )
+            chat_log_entry["response"] = response_texts_for_log(response_payload)
             mark_chat_logs_changed()
         moderate_response_payload(response_payload, prompt_text, safety_checks)
         safe_payload, _ = restore_json(response_payload, token_vault)

@@ -58,13 +58,15 @@ checks. GLiNER2 analyzes text first, followed by enabled regex checks.
 GLiNER2 labels can be enabled or disabled.
 GLiNER2 labels and regex checks can be added or deleted, with those changes saved
 immediately to `ui-config.json`.
+Each GLiNER2 label and regex check can use **Redaction** (the default, `0`) to
+replace detected values with `[REDACTED]` without restoring them, or
+**Pseudonymisation** (`1`) to replace them with reversible tokens.
 Edits to existing checks and other settings still require Save Settings.
 The Logs tab displays the sanitized request payload and the assembled response text
-before token restoration for the 10 most recent chat-completion requests. It includes
-response text and tool-call arguments checked for response PII, with detected spans
-highlighted in the response. These entries are kept in process memory only, served to
-the authenticated UI, and cleared when the dashboard is loaded or the browser page is
-refreshed.
+before token restoration for the 10 most recent chat-completion requests. Response
+text and tool-call arguments are logged for inspection but are not checked for PII.
+These entries are kept in process memory only, served to the authenticated UI, and
+cleared when the dashboard is loaded or the browser page is refreshed.
 Settings are persisted to `UI_CONFIG_FILE`,
 which defaults to `./data/ui-config.json` relative to the process working directory.
 The file contains the upstream and proxy API keys, so keep it private. In Docker, mount
@@ -142,30 +144,28 @@ PII/PHI detections create JSONL records like:
 ```
 
 `outbound` counts request values detected and replaced before forwarding to the
-endpoint LLM. `inbound` counts PII/PHI detected in generated response text and
-tool-call arguments. Response detections are for monitoring only; this proxy does
-not mask them. The matched text and generated token are never included. By default,
-the log file is `./logs/redactions.jsonl` relative to the process working directory
-(`/app/logs/redactions.jsonl` inside the container); mount `/app/logs` to persist it.
+endpoint LLM. Generated response text and tool-call arguments are not scanned or
+counted. By default, the log file is `./logs/redactions.jsonl` relative to the
+process working directory (`/app/logs/redactions.jsonl` inside the container); mount
+`/app/logs` to persist it.
 
 **Reset Counters** starts a new statistics baseline without deleting prior audit
 records. The reset marker and subsequent detections remain in the JSONL log.
-Legacy request records (`direction: "inbound"`) are included as request
-redactions; older response-token restoration records are not included as response
-detections.
+Legacy request records (`direction: "inbound"`) are included as request redactions.
+Historical response detection records are ignored.
 
 ## Important security and production notes
 
 1. **Detection is not perfect.** Enabled GLiNER2 labels and regex checks with a
-   non-empty `regex` in `data/ui-config.json` inspect request text. Detected values
-   are replaced with cryptographically random tokens before forwarding; returned
-   request tokens are restored in the model response. Separately, generated
-   response text and tool-call arguments are checked for monitoring; detected
-   response values are counted but not masked. Repeated request values share a
-   token within one request, including the full message history the client resends;
+   non-empty `regex` in `data/ui-config.json` inspect request text. Depending on
+   each check's redaction option, detected values are replaced with `[REDACTED]`
+   and are not restored, or replaced with cryptographically random tokens that are
+   restored in the model response. Responses are not scanned for PII. Repeated
+   pseudonymised request values share a token within one request, including the full
+   message history the client resends;
    each request gets a fresh token namespace. The token map exists only while that
    request is being processed and is not persisted. These checks may miss PII or
-   obfuscated text. Test both passes against your data and consider Microsoft
+   obfuscated text. Test the request checks against your data and consider Microsoft
    Presidio plus suitable recognizers for a production deployment. GLiNER2 runs
    before the regex checks; when it reports overlapping spans, the highest-confidence
    detection supplies the token label.

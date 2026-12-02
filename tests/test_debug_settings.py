@@ -239,7 +239,7 @@ class DebugSettingsTests(unittest.TestCase):
             main.compile_gliner2_labels(
                 {"gliner2_labels": {"person": {"enabled": True}}}
             ),
-            {"person": {"enabled": True}},
+            {"person": {"enabled": True, "redaction_option": 0}},
         )
 
     def test_add_regex_check_saves_and_rejects_duplicate_name(self):
@@ -271,7 +271,7 @@ class DebugSettingsTests(unittest.TestCase):
         saved = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.assertEqual(
             saved["checks"]["custom_number"],
-            {"enabled": True, "regex": r"\d{4}"},
+            {"enabled": True, "regex": r"\d{4}", "redaction_option": 0},
         )
         self.assertIn(
             "custom_number", [check[0] for check in main.ACTIVE_REDACTION_CHECKS]
@@ -299,10 +299,15 @@ class DebugSettingsTests(unittest.TestCase):
 
         recreate_response = asyncio.run(
             main.add_ui_regex_check(
-                RequestBody(json.dumps(payload).encode("utf-8"))
+                RequestBody(
+                    json.dumps({**payload, "redaction_option": 1}).encode("utf-8")
+                )
             )
         )
         self.assertEqual(recreate_response.status_code, 200)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["checks"]["custom_number"]["redaction_option"], 1)
+        self.assertEqual(main.ACTIVE_REDACTION_CHECKS[0][2], 1)
 
     def test_add_gliner2_label_saves_rejects_duplicate_and_allows_reuse(self):
         class RequestBody:
@@ -328,10 +333,12 @@ class DebugSettingsTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         saved = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.assertEqual(
-            saved["gliner2_labels"]["custom_identifier"], {"enabled": True}
+            saved["gliner2_labels"]["custom_identifier"],
+            {"enabled": True, "redaction_option": 0},
         )
         self.assertEqual(
-            main.ACTIVE_GLINER2_LABELS["custom_identifier"], {"enabled": True}
+            main.ACTIVE_GLINER2_LABELS["custom_identifier"],
+            {"enabled": True, "redaction_option": 0},
         )
 
         with self.assertRaises(main.HTTPException) as raised:
@@ -354,10 +361,15 @@ class DebugSettingsTests(unittest.TestCase):
 
         recreate_response = asyncio.run(
             main.add_ui_gliner2_label(
-                RequestBody(json.dumps(payload).encode("utf-8"))
+                RequestBody(
+                    json.dumps({**payload, "redaction_option": 1}).encode("utf-8")
+                )
             )
         )
         self.assertEqual(recreate_response.status_code, 200)
+        self.assertEqual(
+            main.ACTIVE_GLINER2_LABELS["custom_identifier"]["redaction_option"], 1
+        )
 
     def test_check_key_is_used_as_token_label(self):
         previous_checks = main.ACTIVE_REDACTION_CHECKS
@@ -368,6 +380,7 @@ class DebugSettingsTests(unittest.TestCase):
                     "credit_card_pan": {
                         "enabled": True,
                         "regex": r"\d{4}",
+                        "redaction_option": 1,
                     }
                 }
             }
@@ -377,6 +390,86 @@ class DebugSettingsTests(unittest.TestCase):
 
         self.assertRegex(tokenized, r"\[CREDIT_CARD_PAN_[A-Za-z0-9_-]{22}\]")
         self.assertEqual(counts, {"credit_card_pan": 1})
+
+    def test_regex_redaction_is_irreversible_and_pseudonymisation_is_restored(self):
+        redaction_checks = main.compile_redaction_checks(
+            {
+                "checks": {
+                    "redacted_number": {
+                        "enabled": True,
+                        "regex": "1111",
+                    },
+                    "pseudonymised_number": {
+                        "enabled": True,
+                        "regex": "2222",
+                        "redaction_option": 1,
+                    },
+                }
+            }
+        )
+        vault = main.TokenVault()
+        tokenized, counts = main.tokenize_text(
+            "1111 2222", vault, redaction_checks=redaction_checks, gliner2_labels={}
+        )
+
+        restored, restore_counts = vault.restore_text(tokenized)
+
+        self.assertRegex(tokenized, r"^\[REDACTED\] \[PSEUDONYMISED_NUMBER_[A-Za-z0-9_-]{22}\]$")
+        self.assertEqual(restored, "[REDACTED] 2222")
+        self.assertEqual(counts, {"redacted_number": 1, "pseudonymised_number": 1})
+        self.assertEqual(restore_counts, {"pseudonymised_number": 1})
+
+    def test_gliner_redaction_mode_does_not_create_a_restorable_token(self):
+        class TwoEntityModel:
+            def __init__(self):
+                self.labels_received = None
+
+            def extract_entities(self, text, labels, **_kwargs):
+                self.labels_received = labels
+                return {
+                    "entities": {
+                        "person": [{"start": 0, "end": 5, "confidence": 0.9}],
+                        "full_name": [{"start": 10, "end": 13, "confidence": 0.9}],
+                    }
+                }
+
+        model = TwoEntityModel()
+        labels = {
+            "person": {"enabled": True, "redaction_option": 0},
+            "full_name": {"enabled": True, "redaction_option": 1},
+        }
+        vault = main.TokenVault()
+        counts = Counter()
+        tokenized = main.tokenize_pii(
+            "Alice and Bob", model, labels, vault, counts=counts
+        )
+
+        restored, restore_counts = vault.restore_text(tokenized)
+
+        self.assertEqual(
+            model.labels_received,
+            {"person": {"enabled": True}, "full_name": {"enabled": True}},
+        )
+        self.assertRegex(tokenized, r"^\[REDACTED\] and \[FULL_NAME_[A-Za-z0-9_-]{22}\]$")
+        self.assertEqual(restored, "[REDACTED] and Bob")
+        self.assertEqual(counts, {"person": 1, "full_name": 1})
+        self.assertEqual(restore_counts, {"full_name": 1})
+
+    def test_redaction_option_only_accepts_integer_zero_or_one(self):
+        for invalid_option in (True, "1", 2):
+            with self.subTest(redaction_option=invalid_option):
+                with self.assertRaisesRegex(ValueError, "redaction_option must be 0 or 1"):
+                    main.compile_redaction_checks(
+                        {
+                            "checks": {
+                                "sample": {
+                                    "enabled": True,
+                                    "regex": "x",
+                                    "redaction_option": invalid_option,
+                                }
+                            }
+                        }
+                    )
 
     def test_tokenization_test_uses_transient_regex_settings(self):
         class RequestBody:
@@ -400,6 +493,7 @@ class DebugSettingsTests(unittest.TestCase):
                                 "sample_number": {
                                     "enabled": True,
                                     "regex": r"\d{4}",
+                                    "redaction_option": 1,
                                 }
                             },
                             "gliner2_labels": {},
@@ -435,8 +529,10 @@ class DebugSettingsTests(unittest.TestCase):
         self.addCleanup(setattr, main, "ACTIVE_REDACTION_CHECKS", previous_checks)
         model = StubModel()
         main.model = model
-        main.ACTIVE_GLINER2_LABELS = {"person": {"enabled": True}}
-        main.ACTIVE_REDACTION_CHECKS = [("number", re.compile("1234"))]
+        main.ACTIVE_GLINER2_LABELS = {
+            "person": {"enabled": True, "redaction_option": 1}
+        }
+        main.ACTIVE_REDACTION_CHECKS = [("number", re.compile("1234"), 1)]
         vault = main.TokenVault()
 
         tokenized, counts = main.tokenize_text("Name Alice 1234", vault)
@@ -479,7 +575,7 @@ class DebugSettingsTests(unittest.TestCase):
         tokenized = main.tokenize_pii(
             text,
             model,
-            {"phone_number": {"enabled": True}},
+            {"phone_number": {"enabled": True, "redaction_option": 1}},
             vault,
             counts=counts,
         )
@@ -517,8 +613,8 @@ class DebugSettingsTests(unittest.TestCase):
         labels = main.compile_gliner2_labels(
             {
                 "gliner2_labels": {
-                    "person": {"enabled": True},
-                    "full_name": {"enabled": True},
+                    "person": {"enabled": True, "redaction_option": 1},
+                    "full_name": {"enabled": True, "redaction_option": 1},
                 }
             }
         )
@@ -556,7 +652,7 @@ class DebugSettingsTests(unittest.TestCase):
         tokenized = main.tokenize_pii(
             text,
             FirstOccurrenceModel(),
-            {"full_name": {"enabled": True}},
+            {"full_name": {"enabled": True, "redaction_option": 1}},
             vault,
             counts=counts,
         )
@@ -756,7 +852,7 @@ class DebugSettingsTests(unittest.TestCase):
         self.assertIn(token, response_capture["choices"][0]["content"])
         self.assertIn(b"alice@example.com", b"".join(output))
 
-    def test_response_log_contains_text_checked_before_token_restoration(self):
+    def test_response_log_contains_text_before_token_restoration(self):
         token = "[EMAIL_pseudotoken]"
         payload = {
             "choices": [
@@ -794,37 +890,12 @@ class DebugSettingsTests(unittest.TestCase):
                 ]
             },
         )
-        logged_response = main.response_texts_for_log(
-            payload,
-            [
-                {
-                    "index": 0,
-                    "content": [{"start": 8, "end": 13, "label": "email"}],
-                    "tool_call_arguments": [
-                        {
-                            "index": 0,
-                            "spans": [{"start": 10, "end": 15, "label": "email"}],
-                        }
-                    ],
-                }
-            ],
-        )
-        self.assertEqual(
-            logged_response["choices"][0]["__pii_guardrail_content_spans"],
-            [{"start": 8, "end": 13, "label": "email"}],
-        )
-        self.assertEqual(
-            logged_response["choices"][0]["tool_call_arguments"][0][
-                "__pii_guardrail_spans"
-            ],
-            [{"start": 10, "end": 15, "label": "email"}],
-        )
 
     def test_chat_tokenization_changes_message_content_and_nested_document_context(self):
         previous_checks = main.ACTIVE_REDACTION_CHECKS
         self.addCleanup(setattr, main, "ACTIVE_REDACTION_CHECKS", previous_checks)
         main.ACTIVE_REDACTION_CHECKS = [
-            ("model_tag", re.compile("gpt-4"))
+            ("model_tag", re.compile("gpt-4"), 1)
         ]
         payload = {
             "model": "gpt-4",
@@ -873,7 +944,7 @@ class DebugSettingsTests(unittest.TestCase):
     def test_document_context_is_tokenized_without_messages(self):
         previous_checks = main.ACTIVE_REDACTION_CHECKS
         self.addCleanup(setattr, main, "ACTIVE_REDACTION_CHECKS", previous_checks)
-        main.ACTIVE_REDACTION_CHECKS = [("model_tag", re.compile("gpt-4"))]
+        main.ACTIVE_REDACTION_CHECKS = [("model_tag", re.compile("gpt-4"), 1)]
         payload = {"documentContext": {"text": "patient gpt-4"}}
 
         tokenized, counts = main.tokenize_chat_messages(payload, main.TokenVault())
@@ -955,114 +1026,7 @@ class DebugSettingsTests(unittest.TestCase):
             safety_model.calls[1][0], "Response: Call alice@example.com"
         )
 
-    def test_response_pii_is_counted_without_changing_response_content(self):
-        previous_checks = main.ACTIVE_REDACTION_CHECKS
-        previous_labels = main.ACTIVE_GLINER2_LABELS
-        previous_audit = main.audit_redactions
-        self.addCleanup(setattr, main, "ACTIVE_REDACTION_CHECKS", previous_checks)
-        self.addCleanup(setattr, main, "ACTIVE_GLINER2_LABELS", previous_labels)
-        self.addCleanup(setattr, main, "audit_redactions", previous_audit)
-        main.ACTIVE_REDACTION_CHECKS = [
-            ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"))
-        ]
-        main.ACTIVE_GLINER2_LABELS = {}
-        audit_records = []
-        main.audit_redactions = lambda direction, counts: audit_records.append(
-            (direction, counts.copy())
-        )
-        response = {
-            "choices": [
-                {
-                    "message": {
-                        "content": "Contact alice@example.com",
-                        "tool_calls": [
-                            {
-                                "function": {
-                                    "arguments": '{"email":"bob@example.com"}'
-                                }
-                            }
-                        ],
-                    }
-                }
-            ]
-        }
-
-        response_spans = main.audit_response_pii_payload(response)
-
-        self.assertEqual(
-            response["choices"][0]["message"]["content"],
-            "Contact alice@example.com",
-        )
-        self.assertEqual(
-            response["choices"][0]["message"]["tool_calls"][0]["function"][
-                "arguments"
-            ],
-            '{"email":"bob@example.com"}',
-        )
-        self.assertEqual(
-            audit_records,
-            [
-                ("inbound", Counter({"email": 1})),
-                ("inbound", Counter({"email": 1})),
-            ],
-        )
-        self.assertEqual(
-            response_spans,
-            [
-                {
-                    "index": 0,
-                    "content": [{"start": 8, "end": 25, "label": "email"}],
-                    "tool_call_arguments": [
-                        {
-                            "index": 0,
-                            "spans": [{"start": 10, "end": 25, "label": "email"}],
-                        }
-                    ],
-                }
-            ],
-        )
-
-    def test_response_pii_spans_include_gliner_and_regex_detections(self):
-        class SpanModel:
-            @staticmethod
-            def extract_entities(text, _labels, **_kwargs):
-                start = text.find("Alice")
-                return {
-                    "entities": {
-                        "person": (
-                            [{"start": start, "end": start + 5, "confidence": 0.9}]
-                            if start >= 0
-                            else []
-                        )
-                    }
-                }
-
-        previous_model = main.model
-        previous_checks = main.ACTIVE_REDACTION_CHECKS
-        previous_labels = main.ACTIVE_GLINER2_LABELS
-        previous_audit = main.audit_redactions
-        self.addCleanup(setattr, main, "model", previous_model)
-        self.addCleanup(setattr, main, "ACTIVE_REDACTION_CHECKS", previous_checks)
-        self.addCleanup(setattr, main, "ACTIVE_GLINER2_LABELS", previous_labels)
-        self.addCleanup(setattr, main, "audit_redactions", previous_audit)
-        main.model = SpanModel()
-        main.ACTIVE_REDACTION_CHECKS = [
-            ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"))
-        ]
-        main.ACTIVE_GLINER2_LABELS = {"person": {}}
-        main.audit_redactions = lambda _direction, _counts: None
-
-        spans = main.audit_response_pii("Call Alice at alice@example.com.")
-
-        self.assertEqual(
-            spans,
-            [
-                {"start": 5, "end": 10, "label": "person"},
-                {"start": 14, "end": 31, "label": "email"},
-            ],
-        )
-
-    def test_streamed_response_pii_is_counted(self):
+    def test_streamed_response_is_not_audited_for_pii(self):
         class StreamResponse:
             async def aiter_bytes(self):
                 yield (
@@ -1077,15 +1041,16 @@ class DebugSettingsTests(unittest.TestCase):
                 yield b"data: [DONE]\n\n"
 
         previous_checks = main.ACTIVE_REDACTION_CHECKS
-        previous_labels = main.ACTIVE_GLINER2_LABELS
         previous_audit = main.audit_redactions
         self.addCleanup(setattr, main, "ACTIVE_REDACTION_CHECKS", previous_checks)
-        self.addCleanup(setattr, main, "ACTIVE_GLINER2_LABELS", previous_labels)
         self.addCleanup(setattr, main, "audit_redactions", previous_audit)
         main.ACTIVE_REDACTION_CHECKS = [
-            ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"))
+            (
+                "email",
+                re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+                1,
+            )
         ]
-        main.ACTIVE_GLINER2_LABELS = {}
         audit_records = []
         main.audit_redactions = lambda direction, counts: audit_records.append(
             (direction, counts.copy())
@@ -1108,36 +1073,24 @@ class DebugSettingsTests(unittest.TestCase):
 
         self.assertIn(b"alice@example.com", b"".join(output))
         self.assertIn(b"bob@example.com", b"".join(output))
-        self.assertEqual(
-            audit_records,
-            [
-                ("inbound", Counter({"email": 1})),
-                ("inbound", Counter({"email": 1})),
-            ],
-        )
+        self.assertEqual(audit_records, [])
         self.assertEqual(
             response_capture["choices"],
             [
                 {
                     "index": 0,
                     "content": "Contact alice@example.com ",
-                    "__pii_guardrail_content_spans": [
-                        {"start": 8, "end": 25, "label": "email"}
-                    ],
                     "tool_call_arguments": [
                         {
                             "index": 0,
                             "arguments": '{"email":"bob@example.com"}',
-                            "__pii_guardrail_spans": [
-                                {"start": 10, "end": 25, "label": "email"}
-                            ],
                         }
                     ],
                 }
             ],
         )
 
-    def test_stats_map_legacy_request_counts_and_ignore_response_restorations(self):
+    def test_stats_count_request_detections_and_ignore_response_detections(self):
         audit_path = Path(self.temp_dir.name) / "audit.jsonl"
         audit_path.write_text(
             "\n".join(
@@ -1179,10 +1132,10 @@ class DebugSettingsTests(unittest.TestCase):
         response = asyncio.run(main.get_ui_stats(None))
         stats = json.loads(response.body)
 
-        self.assertEqual(stats["redactions"], 7)
+        self.assertNotIn("redactions", stats)
+        self.assertNotIn("inbound", stats)
         self.assertEqual(stats["outbound"], 6)
-        self.assertEqual(stats["inbound"], 1)
-        self.assertEqual(stats["reasons"], {"email": 2, "phone": 4, "person": 1})
+        self.assertEqual(stats["reasons"], {"email": 2, "phone": 4})
 
 
 if __name__ == "__main__":

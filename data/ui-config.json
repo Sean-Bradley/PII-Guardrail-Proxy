@@ -1,149 +1,196 @@
 {
   "gliner2_labels": {
     "person": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "full_name": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "first_name": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "middle_name": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "last_name": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "date_of_birth": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "email": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "phone_number": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "address": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "street_address": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "city": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "state_or_region": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "postal_code": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "country": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "government_id": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 1
     },
     "national_id_number": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "passport_number": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "drivers_license_number": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "license_number": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "tax_id": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "tax_number": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "bank_account": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "account_number": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "routing_number": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "iban": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "payment_card": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "card_number": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "card_expiry": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "card_cvv": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "username": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "ip_address": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "account_id": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "sensitive_account_id": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "password": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "secret": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "api_key": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "access_token": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "recovery_code": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "sensitive_date": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "document_date": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "expiration_date": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "transaction_date": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "url": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     },
     "file_name": {
-      "enabled": true
+      "enabled": true,
+      "redaction_option": 0
     }
   },
   "checks": {
     "email": {
       "enabled": true,
+      "redaction_option": 0,
       "regex": "\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b"
     },
     "NPI": {
       "enabled": true,
+      "redaction_option": 0,
       "regex": "\\bNPI:\\s*\\d{10}\\b"
     },
     "url": {
       "enabled": true,
+      "redaction_option": 0,
       "regex": "(http|ftp|https):\\/\\/([\\w_-]+(?:(?:\\.[\\w_-]+)+))([\\w.,@?^=%&:\\/~+#-]*[\\w@?^=%&\\/~+#-])"
     }
   },
@@ -167,7 +214,7 @@
       "enabled": true
     }
   },
-  "VLLM_BASE_URL": "http://localhost:1234/v1",
+  "VLLM_BASE_URL": "https://api.runpod.ai/v2/XXXXXXXXXXXXXX/v1",
   "VLLM_API_KEY": "",
   "PROXY_API_KEY": ""
 }
