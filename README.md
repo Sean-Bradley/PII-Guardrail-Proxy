@@ -59,6 +59,12 @@ GLiNER2 labels can be enabled or disabled.
 GLiNER2 labels and regex checks can be added or deleted, with those changes saved
 immediately to `ui-config.json`.
 Edits to existing checks and other settings still require Save Settings.
+The Logs tab displays the sanitized request payload and the assembled response text
+before token restoration for the 10 most recent chat-completion requests. It includes
+response text and tool-call arguments checked for response PII, with detected spans
+highlighted in the response. These entries are kept in process memory only, served to
+the authenticated UI, and cleared when the dashboard is loaded or the browser page is
+refreshed.
 Settings are persisted to `UI_CONFIG_FILE`,
 which defaults to `./data/ui-config.json` relative to the process working directory.
 The file contains the upstream and proxy API keys, so keep it private. In Docker, mount
@@ -102,29 +108,6 @@ buffering the response before sending it.
 The Tokenization Test runs enabled prompt and response safety checks against the
 sample and shows their classifications alongside the tokenized preview. The sample
 is processed locally and is not forwarded to the endpoint LLM.
-
-## Debug payload logging
-
-For temporary troubleshooting, manually add or edit either or both top-level
-booleans in `data/ui-config.json` (keep the rest of the configuration):
-
-```json
-{
-  "DEBUG_LOG_DOWNSTREAM_REQUESTS": true,
-  "DEBUG_LOG_CLIENT_RESPONSES": true
-}
-```
-
-Restart the proxy after editing. The first option prints the request body sent to
-the downstream LLM after tokenization. The second prints the response body sent to
-the client after token restoration; for streaming responses, it prints each outgoing
-SSE chunk. These options are intentionally omitted from the Operations UI and ignored
-when settings are saved there, so they can only be changed by manually editing the
-file.
-
-**Warning:** debug output can contain prompts, raw PII, and model responses. Protect
-stdout/container logs accordingly and turn both options off when troubleshooting is
-complete.
 
 ## Tests
 

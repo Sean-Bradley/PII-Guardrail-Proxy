@@ -1,6 +1,4 @@
 import asyncio
-import contextlib
-import io
 import json
 import os
 import re
@@ -21,8 +19,6 @@ _startup_config.write_text(
             "VLLM_BASE_URL": "http://localhost:8000/v1",
             "VLLM_API_KEY": "",
             "PROXY_API_KEY": "",
-            "DEBUG_LOG_DOWNSTREAM_REQUESTS": True,
-            "DEBUG_LOG_CLIENT_RESPONSES": False,
             "checks": {},
             "gliner2_labels": {},
         }
@@ -66,7 +62,7 @@ class DebugSettingsTests(unittest.TestCase):
         main.UI_CONFIG_FILE = self.config_path
         self.addCleanup(setattr, main, "UI_CONFIG_FILE", previous_path)
 
-    def test_debug_options_are_hidden_from_ui_config(self):
+    def test_removed_debug_options_are_hidden_from_ui_config(self):
         config = main.read_ui_config()
 
         self.assertNotIn("DEBUG_LOG_DOWNSTREAM_REQUESTS", config)
@@ -147,7 +143,38 @@ class DebugSettingsTests(unittest.TestCase):
         saved = json.loads(self.config_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["VLLM_API_KEY"], "")
 
-    def test_ui_save_cannot_change_debug_options(self):
+    def test_saving_vllm_api_key_updates_only_the_key(self):
+        class RequestBody:
+            def __init__(self, body):
+                self.body = body
+
+            async def stream(self):
+                yield self.body
+
+        previous_key = main.VLLM_API_KEY
+        previous_auth = main.check_ui_auth
+        self.addCleanup(setattr, main, "VLLM_API_KEY", previous_key)
+        self.addCleanup(setattr, main, "check_ui_auth", previous_auth)
+        main.check_ui_auth = lambda _request: None
+        main.save_ui_config({"checks": {}, "unrelated_setting": "keep"})
+
+        response = asyncio.run(
+            main.put_ui_vllm_api_key(
+                RequestBody(
+                    json.dumps({"VLLM_API_KEY": "  upstream-secret  "}).encode(
+                        "utf-8"
+                    )
+                )
+            )
+        )
+
+        self.assertEqual(response.status_code, 200)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["VLLM_API_KEY"], "upstream-secret")
+        self.assertEqual(saved["unrelated_setting"], "keep")
+        self.assertEqual(main.VLLM_API_KEY, "upstream-secret")
+
+    def test_ui_save_removes_legacy_debug_options(self):
         main.save_ui_config(
             {
                 "DEBUG_LOG_DOWNSTREAM_REQUESTS": False,
@@ -157,8 +184,41 @@ class DebugSettingsTests(unittest.TestCase):
         )
 
         saved = json.loads(self.config_path.read_text(encoding="utf-8"))
-        self.assertIs(saved["DEBUG_LOG_DOWNSTREAM_REQUESTS"], True)
-        self.assertIs(saved["DEBUG_LOG_CLIENT_RESPONSES"], False)
+        self.assertNotIn("DEBUG_LOG_DOWNSTREAM_REQUESTS", saved)
+        self.assertNotIn("DEBUG_LOG_CLIENT_RESPONSES", saved)
+
+    def test_ui_chat_logs_are_bounded_and_clearable(self):
+        class Request:
+            headers = {}
+
+        previous_logs = list(main.CHAT_LOGS)
+        previous_auth = main.check_ui_auth
+        previous_version = main.CHAT_LOG_VERSION
+
+        def restore_logs():
+            main.CHAT_LOGS.clear()
+            main.CHAT_LOGS.extend(previous_logs)
+
+        self.addCleanup(restore_logs)
+        self.addCleanup(setattr, main, "check_ui_auth", previous_auth)
+        self.addCleanup(setattr, main, "CHAT_LOG_VERSION", previous_version)
+        main.check_ui_auth = lambda _request: None
+        main.CHAT_LOGS.clear()
+        for log_id in range(12):
+            main.CHAT_LOGS.append({"id": log_id})
+
+        response = asyncio.run(main.get_ui_logs(Request()))
+        self.assertEqual(
+            [entry["id"] for entry in json.loads(response.body)["logs"]],
+            list(range(11, 1, -1)),
+        )
+        unchanged_request = Request()
+        unchanged_request.headers = {"if-none-match": response.headers["etag"]}
+        unchanged = asyncio.run(main.get_ui_logs(unchanged_request))
+        self.assertEqual(unchanged.status_code, 304)
+
+        asyncio.run(main.clear_ui_logs(Request()))
+        self.assertEqual(list(main.CHAT_LOGS), [])
 
     def test_ui_config_removes_gliner2_priorities(self):
         config = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -659,27 +719,106 @@ class DebugSettingsTests(unittest.TestCase):
         )
         self.assertEqual(set(safety_model.calls[0][1]), {"response_safety"})
 
-    def test_debug_payload_is_written_to_stdout(self):
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            main.debug_log_downstream_request(b'{"messages":[]}')
+    def test_stream_log_captures_assembled_text_before_token_restoration(self):
+        token_vault = main.TokenVault()
+        token = token_vault.tokenize("alice@example.com", "email")
 
-        self.assertIn('{"messages":[]}', output.getvalue())
+        class StreamResponse:
+            async def aiter_bytes(self):
+                event = {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": f"Contact {token}"},
+                            "finish_reason": None,
+                        }
+                    ]
+                }
+                yield f"data: {json.dumps(event)}\n\n".encode("utf-8")
+                yield b'data: {"choices":[{"index":0,"delta":{},'
+                yield b'"finish_reason":"stop"}]}\n\n'
+                yield b"data: [DONE]\n\n"
 
-    def test_client_response_logging_obeys_its_own_flag(self):
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            main.debug_log_client_response(b'{"choices":[]}')
-        self.assertEqual(output.getvalue(), "")
+        response_capture = {}
 
-        previous_value = main.DEBUG_LOG_CLIENT_RESPONSES
-        self.addCleanup(
-            setattr, main, "DEBUG_LOG_CLIENT_RESPONSES", previous_value
+        async def collect_stream():
+            return [
+                chunk
+                async for chunk in main.stream_chat_completion(
+                    StreamResponse(),
+                    token_vault,
+                    safety_checks={},
+                    response_capture=response_capture,
+                )
+            ]
+
+        output = asyncio.run(collect_stream())
+        self.assertIn(token, response_capture["choices"][0]["content"])
+        self.assertIn(b"alice@example.com", b"".join(output))
+
+    def test_response_log_contains_text_checked_before_token_restoration(self):
+        token = "[EMAIL_pseudotoken]"
+        payload = {
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "content": f"Contact {token}",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {
+                                    "arguments": f'{{"email":"{token}"}}'
+                                },
+                            }
+                        ],
+                    },
+                }
+            ]
+        }
+
+        self.assertEqual(
+            main.response_texts_for_log(payload),
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "content": f"Contact {token}",
+                        "tool_call_arguments": [
+                            {
+                                "index": 0,
+                                "arguments": f'{{"email":"{token}"}}',
+                            }
+                        ],
+                    }
+                ]
+            },
         )
-        main.DEBUG_LOG_CLIENT_RESPONSES = True
-        with contextlib.redirect_stdout(output):
-            main.debug_log_client_response(b'{"choices":[]}')
-        self.assertIn('{"choices":[]}', output.getvalue())
+        logged_response = main.response_texts_for_log(
+            payload,
+            [
+                {
+                    "index": 0,
+                    "content": [{"start": 8, "end": 13, "label": "email"}],
+                    "tool_call_arguments": [
+                        {
+                            "index": 0,
+                            "spans": [{"start": 10, "end": 15, "label": "email"}],
+                        }
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(
+            logged_response["choices"][0]["__pii_guardrail_content_spans"],
+            [{"start": 8, "end": 13, "label": "email"}],
+        )
+        self.assertEqual(
+            logged_response["choices"][0]["tool_call_arguments"][0][
+                "__pii_guardrail_spans"
+            ],
+            [{"start": 10, "end": 15, "label": "email"}],
+        )
 
     def test_chat_tokenization_changes_message_content_and_nested_document_context(self):
         previous_checks = main.ACTIVE_REDACTION_CHECKS
@@ -848,7 +987,7 @@ class DebugSettingsTests(unittest.TestCase):
             ]
         }
 
-        main.audit_response_pii_payload(response)
+        response_spans = main.audit_response_pii_payload(response)
 
         self.assertEqual(
             response["choices"][0]["message"]["content"],
@@ -865,6 +1004,61 @@ class DebugSettingsTests(unittest.TestCase):
             [
                 ("inbound", Counter({"email": 1})),
                 ("inbound", Counter({"email": 1})),
+            ],
+        )
+        self.assertEqual(
+            response_spans,
+            [
+                {
+                    "index": 0,
+                    "content": [{"start": 8, "end": 25, "label": "email"}],
+                    "tool_call_arguments": [
+                        {
+                            "index": 0,
+                            "spans": [{"start": 10, "end": 25, "label": "email"}],
+                        }
+                    ],
+                }
+            ],
+        )
+
+    def test_response_pii_spans_include_gliner_and_regex_detections(self):
+        class SpanModel:
+            @staticmethod
+            def extract_entities(text, _labels, **_kwargs):
+                start = text.find("Alice")
+                return {
+                    "entities": {
+                        "person": (
+                            [{"start": start, "end": start + 5, "confidence": 0.9}]
+                            if start >= 0
+                            else []
+                        )
+                    }
+                }
+
+        previous_model = main.model
+        previous_checks = main.ACTIVE_REDACTION_CHECKS
+        previous_labels = main.ACTIVE_GLINER2_LABELS
+        previous_audit = main.audit_redactions
+        self.addCleanup(setattr, main, "model", previous_model)
+        self.addCleanup(setattr, main, "ACTIVE_REDACTION_CHECKS", previous_checks)
+        self.addCleanup(setattr, main, "ACTIVE_GLINER2_LABELS", previous_labels)
+        self.addCleanup(setattr, main, "audit_redactions", previous_audit)
+        main.model = SpanModel()
+        main.ACTIVE_REDACTION_CHECKS = [
+            ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"))
+        ]
+        main.ACTIVE_GLINER2_LABELS = {"person": {}}
+        main.audit_redactions = lambda _direction, _counts: None
+
+        spans = main.audit_response_pii("Call Alice at alice@example.com.")
+
+        self.assertEqual(
+            spans,
+            [
+                {"start": 5, "end": 10, "label": "person"},
+                {"start": 14, "end": 31, "label": "email"},
             ],
         )
 
@@ -901,10 +1095,15 @@ class DebugSettingsTests(unittest.TestCase):
             return [
                 chunk
                 async for chunk in main.stream_chat_completion(
-                    StreamResponse(), main.TokenVault(), "Prompt", {}
+                    StreamResponse(),
+                    main.TokenVault(),
+                    "Prompt",
+                    {},
+                    response_capture,
                 )
             ]
 
+        response_capture = {}
         output = asyncio.run(collect_stream())
 
         self.assertIn(b"alice@example.com", b"".join(output))
@@ -914,6 +1113,27 @@ class DebugSettingsTests(unittest.TestCase):
             [
                 ("inbound", Counter({"email": 1})),
                 ("inbound", Counter({"email": 1})),
+            ],
+        )
+        self.assertEqual(
+            response_capture["choices"],
+            [
+                {
+                    "index": 0,
+                    "content": "Contact alice@example.com ",
+                    "__pii_guardrail_content_spans": [
+                        {"start": 8, "end": 25, "label": "email"}
+                    ],
+                    "tool_call_arguments": [
+                        {
+                            "index": 0,
+                            "arguments": '{"email":"bob@example.com"}',
+                            "__pii_guardrail_spans": [
+                                {"start": 10, "end": 25, "label": "email"}
+                            ],
+                        }
+                    ],
+                }
             ],
         )
 

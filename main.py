@@ -5,9 +5,8 @@ import logging
 import os
 import re
 import secrets
-import sys
 import time
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Tuple
@@ -27,10 +26,6 @@ from tokenization import TokenVault
 
 load_dotenv()
 UI_CONFIG_FILE = Path(os.getenv("UI_CONFIG_FILE", "./data/ui-config.json"))
-DEBUG_OPTION_KEYS = (
-    "DEBUG_LOG_DOWNSTREAM_REQUESTS",
-    "DEBUG_LOG_CLIENT_RESPONSES",
-)
 
 
 def remove_gliner2_priorities(config: Dict[str, Any]) -> None:
@@ -57,17 +52,6 @@ def load_startup_ui_config() -> Dict[str, Any]:
 
 STARTUP_UI_CONFIG = load_startup_ui_config()
 
-
-def read_debug_option(name: str) -> bool:
-    value = STARTUP_UI_CONFIG.get(name, False)
-    if not isinstance(value, bool):
-        raise RuntimeError(f"{name} must be a boolean in ui-config.json")
-    return value
-
-
-DEBUG_LOG_DOWNSTREAM_REQUESTS = read_debug_option("DEBUG_LOG_DOWNSTREAM_REQUESTS")
-DEBUG_LOG_CLIENT_RESPONSES = read_debug_option("DEBUG_LOG_CLIENT_RESPONSES")
-
 os.environ["HF_HUB_OFFLINE"] = "1"
 from gliner2 import GLiNER2
 
@@ -79,6 +63,8 @@ def tokenize_pii(
     token_vault: TokenVault,
     threshold: float = 0.5,
     counts: Counter | None = None,
+    spans: list[Dict[str, Any]] | None = None,
+    source_offsets: list[int] | None = None,
 ) -> str:
     """
     Detect and tokenize PII, safely handling overlapping spans.
@@ -183,6 +169,20 @@ def tokenize_pii(
         label, replacement = detected_values[match.group(0)]
         if counts is not None:
             counts[label] += 1
+        if spans is not None:
+            start = match.start()
+            end = match.end()
+            spans.append(
+                {
+                    "start": source_offsets[start] if source_offsets else start,
+                    "end": (
+                        source_offsets[end - 1] + 1
+                        if source_offsets
+                        else end
+                    ),
+                    "label": label,
+                }
+            )
         return replacement
 
     return detected_pattern.sub(replace_detected, text)
@@ -578,16 +578,42 @@ def tokenize_text(
     token_vault: TokenVault,
     redaction_checks: list[Tuple[str, re.Pattern[str]]] | None = None,
     gliner2_labels: Dict[str, Dict[str, Any]] | None = None,
+    spans: list[Dict[str, Any]] | None = None,
 ) -> Tuple[str, Counter]:
     counts = Counter()
+    original_value = value
+    source_offsets = None
 
     def replace_attachment_filename(match: re.Match[str]) -> str:
         counts["attachment_filename"] += 1
+        if spans is not None:
+            spans.append(
+                {
+                    "start": match.start(1),
+                    "end": match.end(1),
+                    "label": "attachment_filename",
+                }
+            )
         return token_vault.tokenize(
             match.group(1), "attachment_filename", reason="attachment_filename"
         )
 
-    value = ATTACHMENT_FILENAME_PATTERN.sub(replace_attachment_filename, value)
+    if spans is None:
+        value = ATTACHMENT_FILENAME_PATTERN.sub(replace_attachment_filename, value)
+    else:
+        parts = []
+        source_offsets = []
+        cursor = 0
+        for match in ATTACHMENT_FILENAME_PATTERN.finditer(value):
+            parts.append(value[cursor : match.start()])
+            source_offsets.extend(range(cursor, match.start()))
+            replacement = replace_attachment_filename(match)
+            parts.append(replacement)
+            source_offsets.extend([match.start(1)] * len(replacement))
+            cursor = match.end()
+        parts.append(value[cursor:])
+        source_offsets.extend(range(cursor, len(value)))
+        value = "".join(parts)
 
     value = tokenize_pii(
         value,
@@ -595,10 +621,27 @@ def tokenize_text(
         ACTIVE_GLINER2_LABELS if gliner2_labels is None else gliner2_labels,
         token_vault,
         counts=counts,
+        spans=spans,
+        source_offsets=source_offsets,
     )
 
     checks = ACTIVE_REDACTION_CHECKS if redaction_checks is None else redaction_checks
     for check_key, pattern in checks:
+        if spans is not None:
+            for match in pattern.finditer(original_value):
+                if any(
+                    existing["start"] < match.end()
+                    and match.start() < existing["end"]
+                    for existing in spans
+                ):
+                    continue
+                spans.append(
+                    {
+                        "start": match.start(),
+                        "end": match.end(),
+                        "label": check_key,
+                    }
+                )
 
         def sub(match, reason=check_key, label=check_key.upper()):
             counts[reason] += 1
@@ -609,9 +652,11 @@ def tokenize_text(
     return value, counts
 
 
-def audit_response_pii(text: str) -> None:
-    _, counts = tokenize_text(text, TokenVault())
+def audit_response_pii(text: str) -> list[Dict[str, Any]]:
+    spans: list[Dict[str, Any]] = []
+    _, counts = tokenize_text(text, TokenVault(), spans=spans)
     audit_redactions("inbound", counts)
+    return spans
 
 
 def tokenize_content(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
@@ -721,30 +766,101 @@ def restore_json(value: Any, token_vault: TokenVault) -> Tuple[Any, Counter]:
     return value, total
 
 
-def audit_response_pii_payload(payload: Any) -> None:
+def audit_response_pii_payload(payload: Any) -> list[Dict[str, Any]]:
     if not isinstance(payload, dict):
-        return
+        return []
     choices = payload.get("choices")
     if not isinstance(choices, list):
-        return
-    for choice in choices:
+        return []
+    response_spans = []
+    for choice_index, choice in enumerate(choices):
         if not isinstance(choice, dict):
             continue
         message = choice.get("message")
         if not isinstance(message, dict):
             continue
         response_text = "\n".join(extract_text_segments(message.get("content")))
-        audit_response_pii(response_text)
+        choice_spans = {
+            "index": choice.get("index", choice_index),
+            "content": audit_response_pii(response_text),
+        }
         tool_calls = message.get("tool_calls")
         if isinstance(tool_calls, list):
-            for tool_call in tool_calls:
+            tool_spans = []
+            for tool_index, tool_call in enumerate(tool_calls):
                 if not isinstance(tool_call, dict):
                     continue
                 function = tool_call.get("function")
                 if isinstance(function, dict) and isinstance(
                     function.get("arguments"), str
                 ):
-                    audit_response_pii(function["arguments"])
+                    tool_spans.append(
+                        {
+                            "index": tool_call.get("index", tool_index),
+                            "spans": audit_response_pii(function["arguments"]),
+                        }
+                    )
+            if tool_spans:
+                choice_spans["tool_call_arguments"] = tool_spans
+        response_spans.append(choice_spans)
+    return response_spans
+
+
+def response_texts_for_log(
+    payload: Any, response_spans: list[Dict[str, Any]] | None = None
+) -> Any:
+    if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list):
+        return payload
+
+    choices = []
+    spans_by_index = {
+        item["index"]: item
+        for item in response_spans or []
+        if isinstance(item, dict) and "index" in item
+    }
+    for choice_index, choice in enumerate(payload["choices"]):
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            continue
+
+        logged_choice = {
+            "index": choice.get("index", choice_index),
+            "content": "\n".join(extract_text_segments(message.get("content"))),
+        }
+        choice_spans = spans_by_index.get(logged_choice["index"], {})
+        if choice_spans.get("content"):
+            logged_choice["__pii_guardrail_content_spans"] = choice_spans["content"]
+        tool_arguments = []
+        tool_spans_by_index = {
+            item["index"]: item.get("spans", [])
+            for item in choice_spans.get("tool_call_arguments", [])
+            if isinstance(item, dict) and "index" in item
+        }
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tool_index, tool_call in enumerate(tool_calls):
+                if not isinstance(tool_call, dict):
+                    continue
+                function = tool_call.get("function")
+                if isinstance(function, dict) and isinstance(
+                    function.get("arguments"), str
+                ):
+                    logged_tool_call = {
+                        "index": tool_call.get("index", tool_index),
+                        "arguments": function["arguments"],
+                    }
+                    spans = tool_spans_by_index.get(
+                        logged_tool_call["index"], []
+                    )
+                    if spans:
+                        logged_tool_call["__pii_guardrail_spans"] = spans
+                    tool_arguments.append(logged_tool_call)
+        if tool_arguments:
+            logged_choice["tool_call_arguments"] = tool_arguments
+        choices.append(logged_choice)
+    return {"choices": choices}
 
 
 # ---------------------------------------------------------------------------
@@ -758,6 +874,45 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+CHAT_LOG_LIMIT = 10
+CHAT_LOGS = deque(maxlen=CHAT_LOG_LIMIT)
+CHAT_LOG_SEQUENCE = 0
+CHAT_LOG_VERSION = 0
+
+
+def mark_chat_logs_changed() -> None:
+    global CHAT_LOG_VERSION
+    CHAT_LOG_VERSION += 1
+
+
+def first_chat_prompt(payload: Any) -> str:
+    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+        return ""
+    for message in payload["messages"]:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "\n".join(
+                item if isinstance(item, str) else item["text"]
+                for item in content
+                if isinstance(item, str)
+                or isinstance(item, dict) and isinstance(item.get("text"), str)
+            )
+        if isinstance(content, dict) and isinstance(content.get("text"), str):
+            return content["text"]
+        return ""
+    return ""
+
+
+def response_payload_for_log(body: bytes) -> Any:
+    try:
+        return json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return body.decode("utf-8", errors="replace")
 
 
 def check_proxy_auth(authorization: str | None) -> None:
@@ -822,8 +977,8 @@ def read_ui_config() -> Dict[str, Any]:
             raise HTTPException(
                 status_code=500, detail="Saved UI configuration must be a JSON object"
             )
-    for key in DEBUG_OPTION_KEYS:
-        config.pop(key, None)
+    config.pop("DEBUG_LOG_DOWNSTREAM_REQUESTS", None)
+    config.pop("DEBUG_LOG_CLIENT_RESPONSES", None)
     remove_gliner2_priorities(config)
     config.setdefault("VLLM_BASE_URL", VLLM_BASE_URL)
     config.setdefault("VLLM_API_KEY", VLLM_API_KEY)
@@ -837,26 +992,9 @@ def proxy_api_key_preview(api_key: str) -> str:
 
 
 def save_ui_config(config: Dict[str, Any]) -> None:
-    debug_options: Dict[str, bool] = {}
-    if UI_CONFIG_FILE.exists():
-        try:
-            with UI_CONFIG_FILE.open("r", encoding="utf-8") as config_file:
-                saved_config = json.load(config_file)
-        except (OSError, json.JSONDecodeError) as exc:
-            raise RuntimeError(
-                "Unable to preserve manually configured debug options"
-            ) from exc
-        if not isinstance(saved_config, dict):
-            raise RuntimeError("Saved UI configuration must be a JSON object")
-        for key in DEBUG_OPTION_KEYS:
-            value = saved_config.get(key, False)
-            if not isinstance(value, bool):
-                raise RuntimeError(f"{key} must be a boolean in ui-config.json")
-            debug_options[key] = value
-    for key in DEBUG_OPTION_KEYS:
-        config.pop(key, None)
+    config.pop("DEBUG_LOG_DOWNSTREAM_REQUESTS", None)
+    config.pop("DEBUG_LOG_CLIENT_RESPONSES", None)
     remove_gliner2_priorities(config)
-    config.update(debug_options)
 
     UI_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
     temp_path = UI_CONFIG_FILE.with_name(
@@ -870,28 +1008,6 @@ def save_ui_config(config: Dict[str, Any]) -> None:
         os.replace(temp_path, UI_CONFIG_FILE)
     finally:
         temp_path.unlink(missing_ok=True)
-
-
-def debug_log_body(direction: str, body: bytes | str) -> None:
-    if isinstance(body, bytes):
-        text = body.decode("utf-8", errors="backslashreplace")
-    else:
-        text = body
-    print(
-        f"\n===== DEBUG {direction} =====\n{text}\n===== END DEBUG {direction} =====",
-        file=sys.stdout,
-        flush=True,
-    )
-
-
-def debug_log_downstream_request(body: bytes) -> None:
-    if DEBUG_LOG_DOWNSTREAM_REQUESTS:
-        debug_log_body("request sent to downstream LLM", body)
-
-
-def debug_log_client_response(body: bytes | str) -> None:
-    if DEBUG_LOG_CLIENT_RESPONSES:
-        debug_log_body("response sent to client", body)
 
 
 def validate_vllm_base_url(value: Any) -> str:
@@ -993,6 +1109,8 @@ UI_PAGE = r"""<!doctype html>
             --row: #fcfdfb;
             --divider: #edf0ed;
             --error: #a63c27;
+            --detection-highlight: #ffe08a;
+            --detection-highlight-ink: #3b2b00;
             --panel-shadow: rgba(28, 54, 41, .07);
             --focus-ring: rgba(23, 104, 77, .12);
             font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
@@ -1015,6 +1133,8 @@ UI_PAGE = r"""<!doctype html>
             --row: #1c2721;
             --divider: #344139;
             --error: #ff9a83;
+            --detection-highlight: #66551f;
+            --detection-highlight-ink: #fff3c4;
             --panel-shadow: rgba(0, 0, 0, .22);
             --focus-ring: rgba(98, 187, 145, .2);
         }
@@ -1102,20 +1222,66 @@ UI_PAGE = r"""<!doctype html>
         .head-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
         .reset-counters-status { color: var(--muted); font-size: 12px; }
         .reset-counters-status[data-state="error"] { color: var(--error); }
-        .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 30px; }
+        .dashboard-overview { display: grid; grid-template-columns: minmax(240px, .7fr) minmax(0, 1.3fr); gap: 16px; }
+        .stats { display: grid; grid-template-columns: 1fr; align-content: start; gap: 12px; }
         .stat { min-height: 122px; padding: 19px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
         .stat-label { color: var(--muted); font-size: 13px; }
         .stat-value { display: block; margin-top: 12px; font-size: 31px; font-weight: 750; letter-spacing: 0; }
         .stat-description { margin: 8px 0 0; color: var(--muted); font-size: 11px; line-height: 1.4; }
-        .content-grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(230px, .6fr); gap: 16px; }
+        .settings-tabs { display: flex; gap: 4px; margin-bottom: 16px; overflow-x: auto; border-bottom: 1px solid var(--line); }
+        .settings-tab { flex: 1 0 auto; padding: 12px 16px; color: var(--muted); background: transparent; border: 0; border-bottom: 3px solid transparent; font-weight: 700; white-space: nowrap; }
+        .settings-tab[aria-selected="true"] { color: var(--green); border-bottom-color: var(--green); }
+        .settings-tab:focus-visible { outline: 3px solid var(--focus-ring); outline-offset: -3px; }
+        .content-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+        .content-grid.logs-active { grid-template-columns: minmax(0, 1fr); }
+        .logs-tabpanel { grid-column: 1 / -1; }
+        .dashboard-tabpanel { display: grid; gap: 16px; }
+        .dashboard-tabpanel[hidden] { display: none; }
+        .dashboard-panel-head { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .logs-memory-note { margin: 0; color: var(--muted); font-size: 13px; }
+        .logs-layout { display: grid; grid-template-columns: minmax(220px, .7fr) minmax(0, 1.3fr); gap: 16px; height: min(72vh, 720px); min-height: 420px; }
+        .logs-list-section, .logs-payload-section { display: flex; flex-direction: column; min-height: 0; }
+        .logs-list-section { min-width: 0; overflow: hidden; }
+        .logs-chat-list { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 7px; overflow-x: hidden; overflow-y: auto; min-width: 0; min-height: 0; margin: 0; padding: 0; list-style: none; }
+        .logs-chat-list li { min-width: 0; }
+        .logs-chat-item { display: block; width: 100%; max-width: 100%; min-width: 0; overflow: hidden; padding: 11px 12px; color: var(--ink); background: var(--row); border: 1px solid var(--line); border-radius: 5px; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+        .logs-chat-item[aria-pressed="true"] { color: var(--green-dark); border-color: var(--green); }
+        .logs-payload-column { display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; min-height: 0; }
+        .logs-payload { display: block; width: 100%; min-width: 0; min-height: 0; flex: 1; margin: 0; overflow: auto; padding: 12px; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 5px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+        .logs-payload mark { color: var(--detection-highlight-ink); background: var(--detection-highlight); border-radius: 2px; }
         .tokenization-test { margin-top: 16px; }
         .tokenization-test-fields { display: grid; gap: 14px; }
+        .tokenization-test-input-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+        .tokenization-test-input-heading label { margin-bottom: 0; }
+        .tokenization-test-input-heading button { min-height: 34px; padding: 0 12px; font-size: 12px; }
+        .tokenization-test-input-heading button[hidden] { display: none; }
         .tokenization-test textarea { min-height: 120px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; line-height: 1.5; }
-        .tokenization-test textarea[readonly] { color: var(--muted); }
+        .tokenization-test-output-label { display: block; margin-bottom: 6px; }
+        .tokenization-test-output {
+            display: block;
+            width: 100%;
+            height: 220px;
+            min-height: 120px;
+            margin: 0;
+            overflow: auto;
+            padding: 12px 13px;
+            color: var(--muted);
+            background: var(--field);
+            border: 1px solid var(--line-strong);
+            border-radius: 5px;
+            resize: vertical;
+            font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+            font-size: 13px;
+            line-height: 1.5;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+        .tokenization-test-output-safety { height: 124px; }
         .tokenization-test-status { min-height: 18px; margin: 8px 0 0; color: var(--muted); font-size: 12px; }
         .tokenization-test-status[data-state="error"] { color: var(--error); }
         .settings-stack { display: grid; align-content: start; gap: 16px; }
-        .connection-fields { display: grid; gap: 14px; max-width: 640px; }
+        .settings-stack[hidden] { display: none; }
+        .connection-fields { display: grid; gap: 14px; }
         .connection-fields input { min-height: 41px; font-size: 13px; }
         .connection-url-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
         .connection-url-row input { min-width: 0; }
@@ -1133,7 +1299,7 @@ UI_PAGE = r"""<!doctype html>
         .settings-group-title { margin: 0 0 12px; color: var(--muted); font-size: 12px; font-weight: 750; }
         .proxy-key-warning { margin: 0 0 10px; color: var(--error); font-size: 13px; font-weight: 650; }
         .proxy-key-warning[hidden] { display: none; }
-        .proxy-key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; max-width: 640px; }
+        .proxy-key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; }
         .proxy-key-preview { overflow: hidden; color: var(--ink); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; text-overflow: ellipsis; }
         .proxy-url-value { display: block; overflow-wrap: anywhere; color: var(--ink); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; }
         .key-dialog { width: min(480px, calc(100vw - 32px)); padding: 22px; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
@@ -1180,8 +1346,12 @@ UI_PAGE = r"""<!doctype html>
         @media (max-width: 720px) {
             main { margin-top: 36px; }
             .lock-layout, .content-grid { grid-template-columns: 1fr; gap: 24px; }
+            .logs-layout { grid-template-columns: 1fr; height: auto; min-height: 0; }
+            .logs-list-section { max-height: 32vh; min-height: 180px; }
+            .logs-payload-column { grid-template-rows: minmax(240px, 1fr) minmax(240px, 1fr); }
             .lock-panel { padding: 22px; }
             .dashboard-head { align-items: start; flex-direction: column; }
+            .dashboard-overview { grid-template-columns: 1fr; }
             .stats { gap: 8px; }
             .stat { min-height: 105px; padding: 14px; }
             .stat-value { font-size: 25px; }
@@ -1236,25 +1406,47 @@ UI_PAGE = r"""<!doctype html>
                     <p class="subhead">PII/PHI redaction activity and persisted application settings.</p>
                 </div>
                 <div class="head-actions">
-                    <button id="refresh-button" class="secondary" type="button">Refresh</button>
-                    <button id="reset-counters-button" class="secondary" type="button">Reset Counters</button>
-                    <span id="reset-counters-status" class="reset-counters-status" role="status" aria-live="polite"></span>
                     <button id="logout-button" class="secondary" type="button">Lock console</button>
                 </div>
             </div>
-            <div class="stats" aria-label="PII/PHI detection counts">
-                <div class="stat"><span class="stat-label">Total PII/PHI detections</span><strong id="total-stat" class="stat-value">0</strong><p class="stat-description">Combined request redactions and response detections.</p></div>
-                <div class="stat"><span class="stat-label">Request PII/PHI redactions</span><strong id="outbound-stat" class="stat-value">0</strong><p class="stat-description">Detected and replaced before the request is sent to the endpoint LLM.</p></div>
-                <div class="stat"><span class="stat-label">Response PII/PHI detections</span><strong id="inbound-stat" class="stat-value">0</strong><p class="stat-description">Configured checks inspect generated response text; detections are logged only, not masked.</p></div>
+            <div class="settings-tabs" role="tablist" aria-label="Settings and testing">
+                <button id="dashboard-tab" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="dashboard-tabpanel" tabindex="0">Dashboard</button>
+                <button id="application-settings-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="application-settings-tabpanel" tabindex="-1">Application Settings</button>
+                <button id="guardrail-settings-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="guardrail-settings-tabpanel" tabindex="-1">Guardrail Settings</button>
+                <button id="guardrail-testing-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="guardrail-testing-tabpanel" tabindex="-1">Guardrail Testing</button>
+                <button id="logs-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="logs-tabpanel" tabindex="-1">Logs</button>
             </div>
-            <div class="content-grid">
-                <div class="settings-stack">
+            <div id="dashboard-content-grid" class="content-grid">
+                <div id="dashboard-tabpanel" class="dashboard-tabpanel" role="tabpanel" aria-labelledby="dashboard-tab" tabindex="0">
+                    <div class="dashboard-panel-head">
+                        <button id="refresh-button" class="secondary" type="button">Refresh</button>
+                        <button id="reset-counters-button" class="secondary" type="button">Reset Counters</button>
+                        <span id="reset-counters-status" class="reset-counters-status" role="status" aria-live="polite"></span>
+                    </div>
+                    <div class="dashboard-overview">
+                        <div class="stats" aria-label="PII/PHI detection counts">
+                            <div class="stat"><span class="stat-label">Total PII/PHI detections</span><strong id="total-stat" class="stat-value">0</strong><p class="stat-description">Combined request redactions and response detections.</p></div>
+                            <div class="stat"><span class="stat-label">Request PII/PHI redactions</span><strong id="outbound-stat" class="stat-value">0</strong><p class="stat-description">Detected and replaced before the request is sent to the endpoint LLM.</p></div>
+                            <div class="stat"><span class="stat-label">Response PII/PHI detections</span><strong id="inbound-stat" class="stat-value">0</strong><p class="stat-description">Configured checks inspect generated response text; detections are logged only, not masked.</p></div>
+                        </div>
+                        <section id="reasons-panel" class="section" aria-labelledby="reasons-title">
+                            <div class="section-head">
+                                <h2 id="reasons-title">PII/PHI detections by type</h2>
+                            </div>
+                            <ul id="reason-list" class="reason-list"></ul>
+                            <div class="latest">
+                                <span class="stat-label">Latest audit entry</span>
+                                <time id="latest-stat">No activity recorded</time>
+                            </div>
+                        </section>
+                    </div>
+                </div>
+                <div id="application-settings-tabpanel" class="settings-stack" role="tabpanel" aria-labelledby="application-settings-tab" tabindex="0" hidden>
                     <section class="section" aria-labelledby="settings-title">
                         <div class="section-head">
                             <h2 id="settings-title">Application settings</h2>
-                            <button class="secondary panel-toggle" type="button" aria-controls="application-settings-content" aria-expanded="false" aria-label="Expand Application settings" data-panel-title="Application settings">Expand</button>
                         </div>
-                        <div id="application-settings-content" hidden>
+                        <div>
                             <div class="settings-group">
                                 <h3 class="settings-group-title">Upstream connection</h3>
                                 <div class="connection-fields">
@@ -1268,7 +1460,11 @@ UI_PAGE = r"""<!doctype html>
                                     </div>
                                     <div class="setting-field">
                                         <label for="vllm-api-key">vLLM API Key (optional)</label>
-                                        <input id="vllm-api-key" type="password" autocomplete="new-password">
+                                        <div class="connection-url-row">
+                                            <input id="vllm-api-key" type="password" autocomplete="new-password">
+                                            <button id="save-vllm-api-key-button" class="primary" type="button">Save</button>
+                                        </div>
+                                        <p id="vllm-api-key-status" class="models-check-status" role="status" aria-live="polite"></p>
                                     </div>
                                 </div>
                             </div>
@@ -1291,6 +1487,8 @@ UI_PAGE = r"""<!doctype html>
                             </div>
                         </div>
                     </section>
+                </div>
+                <div id="guardrail-settings-tabpanel" class="settings-stack" role="tabpanel" aria-labelledby="guardrail-settings-tab" tabindex="0" hidden>
                     <section class="section" aria-labelledby="safety-checks-title">
                         <div class="section-head">
                             <h2 id="safety-checks-title">Safety Moderation</h2>
@@ -1336,6 +1534,8 @@ UI_PAGE = r"""<!doctype html>
                             </div>
                         </div>
                     </section>
+                </div>
+                <div id="guardrail-testing-tabpanel" class="settings-stack" role="tabpanel" aria-labelledby="guardrail-testing-tab" tabindex="0" hidden>
                     <section class="section tokenization-test" aria-labelledby="tokenization-test-title">
                         <div class="section-head">
                             <h2 id="tokenization-test-title">Tokenization Test</h2>
@@ -1343,31 +1543,51 @@ UI_PAGE = r"""<!doctype html>
                         </div>
                         <div class="tokenization-test-fields">
                             <div class="setting-field">
-                                <label for="tokenization-test-input">Sample text</label>
-                                <textarea id="tokenization-test-input" rows="8" placeholder="Paste sample text to check your detection settings."></textarea>
+                                <div class="tokenization-test-input-heading">
+                                    <label for="tokenization-test-input">Sample text</label>
+                                    <button id="tokenization-test-button" class="primary" type="button" hidden>Test</button>
+                                </div>
+                                <textarea id="tokenization-test-input" rows="8" placeholder="Paste sample text, then choose Test."></textarea>
                             </div>
                             <div class="setting-field">
-                                <label for="tokenization-test-output">Tokenized output</label>
-                                <textarea id="tokenization-test-output" rows="10" readonly aria-live="polite" placeholder="Tokenized text will appear here when the sample loses focus."></textarea>
+                                <span id="tokenization-test-output-label" class="stat-label tokenization-test-output-label">Tokenized output</span>
+                                <pre id="tokenization-test-output" class="tokenization-test-output" aria-labelledby="tokenization-test-output-label" aria-live="polite">Tokenized text will appear here after you choose Test.</pre>
                             </div>
                             <div class="setting-field">
-                                <label for="tokenization-test-safety-output">Safety moderation results</label>
-                                <textarea id="tokenization-test-safety-output" rows="5" readonly aria-live="polite" placeholder="Enabled safety check results will appear here."></textarea>
+                                <span id="tokenization-test-safety-output-label" class="stat-label tokenization-test-output-label">Safety moderation results</span>
+                                <pre id="tokenization-test-safety-output" class="tokenization-test-output tokenization-test-output-safety" aria-labelledby="tokenization-test-safety-output-label" aria-live="polite">Enabled safety check results will appear here.</pre>
                             </div>
                         </div>
                         <p id="tokenization-test-status" class="tokenization-test-status" role="status" aria-live="polite"></p>
                     </section>
                 </div>
-                <section class="section" aria-labelledby="reasons-title">
-                    <div class="section-head">
-                        <h2 id="reasons-title">PII/PHI detections by type</h2>
+                <div id="logs-tabpanel" class="settings-stack logs-tabpanel" role="tabpanel" aria-labelledby="logs-tab" tabindex="0" hidden>
+                    <p class="logs-memory-note">These sanitized requests and assembled pre-restoration responses are held temporarily in memory. They are not written to disk or external logging services. Refreshing this page clears the list.</p>
+                    <div class="logs-layout">
+                        <section class="section logs-list-section" aria-labelledby="logs-chats-title">
+                            <div class="section-head">
+                                <h2 id="logs-chats-title">Chats</h2>
+                            </div>
+                            <ul id="logs-chat-list" class="logs-chat-list" aria-label="Recent chat requests"></ul>
+                            <p id="logs-list-status" class="section-note" role="status" aria-live="polite">No chats captured yet.</p>
+                        </section>
+                        <div class="logs-payload-column">
+                            <section class="section logs-payload-section" aria-labelledby="logs-request-title">
+                                <div class="section-head">
+                                    <h2 id="logs-request-title">Sanitized request sent to LLM endpoint</h2>
+                                </div>
+                                <pre id="logs-request-payload" class="logs-payload" spellcheck="false" aria-label="Sanitized request payload">Select a chat to inspect its request payload.</pre>
+                            </section>
+                            <section class="section logs-payload-section" aria-labelledby="logs-response-title">
+                                <div class="section-head">
+                                    <h2 id="logs-response-title">Assembled LLM response before token restoration</h2>
+                                    <p class="section-note">Detected PII/PHI is highlighted.</p>
+                                </div>
+                                <pre id="logs-response-payload" class="logs-payload" aria-label="Assembled response before token restoration">Select a chat to inspect its response payload.</pre>
+                            </section>
+                        </div>
                     </div>
-                    <ul id="reason-list" class="reason-list"></ul>
-                    <div class="latest">
-                        <span class="stat-label">Latest audit entry</span>
-                        <time id="latest-stat">No activity recorded</time>
-                    </div>
-                </section>
+                </div>
             </div>            
         </section>
         <dialog id="proxy-key-dialog" class="key-dialog" aria-labelledby="proxy-key-dialog-title" aria-describedby="proxy-key-dialog-description">
@@ -1425,6 +1645,12 @@ UI_PAGE = r"""<!doctype html>
         const loginNote = document.querySelector("#login-note");
         const resetCountersButton = document.querySelector("#reset-counters-button");
         const resetCountersStatus = document.querySelector("#reset-counters-status");
+        const contentGrid = document.querySelector("#dashboard-content-grid");
+        const logsTab = document.querySelector("#logs-tab");
+        const logsChatList = document.querySelector("#logs-chat-list");
+        const logsListStatus = document.querySelector("#logs-list-status");
+        const logsRequestPayload = document.querySelector("#logs-request-payload");
+        const logsResponsePayload = document.querySelector("#logs-response-payload");
         const settingsContainer = document.querySelector("#pii-settings");
         const labelSettingsContainer = document.querySelector("#gliner2-label-settings");
         const safetySettingsContainer = document.querySelector("#safety-check-settings");
@@ -1441,6 +1667,7 @@ UI_PAGE = r"""<!doctype html>
         const tokenizationTestOutput = document.querySelector("#tokenization-test-output");
         const tokenizationTestSafetyOutput = document.querySelector("#tokenization-test-safety-output");
         const tokenizationTestStatus = document.querySelector("#tokenization-test-status");
+        const tokenizationTestButton = document.querySelector("#tokenization-test-button");
         const proxyUrl = new URL(window.location.href);
         proxyUrl.pathname = proxyUrl.pathname.replace(/\/+$/, "") + "/v1";
         proxyUrl.search = "";
@@ -1464,6 +1691,11 @@ UI_PAGE = r"""<!doctype html>
         let pendingProxyApiKey = "";
         let settingsRevision = 0;
         let regexCheckFieldId = 0;
+        let dashboardInitialized = false;
+        let chatLogs = [];
+        let selectedChatLogId = null;
+        let chatLogsVersion = null;
+        let chatLogsRefreshInProgress = false;
 
         function setConfigNote(message) {
             for (const note of configNotes) note.textContent = message;
@@ -1505,6 +1737,236 @@ UI_PAGE = r"""<!doctype html>
                 );
             });
         }
+
+        const settingsTabs = [...document.querySelectorAll(".settings-tab")];
+        function activateSettingsTab(tab, moveFocus = false) {
+            for (const candidate of settingsTabs) {
+                const selected = candidate === tab;
+                candidate.setAttribute("aria-selected", String(selected));
+                candidate.tabIndex = selected ? 0 : -1;
+                document.getElementById(candidate.getAttribute("aria-controls")).hidden = !selected;
+            }
+            contentGrid.classList.toggle("logs-active", tab === logsTab);
+            if (moveFocus) tab.focus();
+            if (tab === logsTab) void refreshChatLogs();
+        }
+
+        for (const [index, tab] of settingsTabs.entries()) {
+            tab.addEventListener("click", () => activateSettingsTab(tab));
+            tab.addEventListener("keydown", (event) => {
+                let nextIndex;
+                if (event.key === "ArrowRight") nextIndex = (index + 1) % settingsTabs.length;
+                else if (event.key === "ArrowLeft") nextIndex = (index - 1 + settingsTabs.length) % settingsTabs.length;
+                else if (event.key === "Home") nextIndex = 0;
+                else if (event.key === "End") nextIndex = settingsTabs.length - 1;
+                else return;
+                event.preventDefault();
+                activateSettingsTab(settingsTabs[nextIndex], true);
+            });
+        }
+
+        function renderChatLogs() {
+            logsChatList.replaceChildren();
+            if (!chatLogs.length) {
+                logsListStatus.textContent = "No chats captured yet.";
+                logsRequestPayload.textContent = "Select a chat to inspect its request payload.";
+                logsResponsePayload.textContent = "Select a chat to inspect its response payload.";
+                return;
+            }
+
+            logsListStatus.textContent = "";
+            for (const entry of chatLogs) {
+                const fullTitle = (typeof entry.title === "string" ? entry.title : "").trim();
+                const hoverTitle = fullTitle.length > 45
+                    ? `${fullTitle.slice(0, 42)}...`
+                    : fullTitle || "No text prompt";
+                const item = document.createElement("li");
+                const button = document.createElement("button");
+                button.className = "logs-chat-item";
+                button.type = "button";
+                button.textContent = fullTitle || "No text prompt";
+                button.title = hoverTitle;
+                button.setAttribute("aria-pressed", String(entry.id === selectedChatLogId));
+                button.addEventListener("click", () => selectChatLog(entry));
+                item.append(button);
+                logsChatList.append(item);
+            }
+        }
+
+        function selectChatLog(entry) {
+            selectedChatLogId = entry.id;
+            logsRequestPayload.textContent = JSON.stringify(entry.request, null, 2);
+            logsResponsePayload.replaceChildren();
+            if (entry.response === null) {
+                logsResponsePayload.textContent = "No endpoint response captured yet.";
+            } else if (typeof entry.response === "string") {
+                appendJsonString(
+                    logsResponsePayload,
+                    entry.response,
+                    entry.response_spans
+                );
+            } else {
+                appendResponseJson(logsResponsePayload, entry.response);
+            }
+            renderChatLogs();
+        }
+
+        function appendJsonString(container, value, spans = []) {
+            const codePoints = Array.from(value);
+            const utf16Offsets = [0];
+            for (const character of codePoints) {
+                utf16Offsets.push(utf16Offsets.at(-1) + character.length);
+            }
+            const ranges = (Array.isArray(spans) ? spans : [])
+                .filter((span) =>
+                    Number.isInteger(span.start)
+                    && Number.isInteger(span.end)
+                    && span.start >= 0
+                    && span.start < span.end
+                    && span.end <= codePoints.length
+                )
+                .map((span) => ({
+                    start: utf16Offsets[span.start],
+                    end: utf16Offsets[span.end],
+                    label: span.label,
+                }))
+                .sort((left, right) => left.start - right.start || left.end - right.end);
+            const merged = [];
+            for (const range of ranges) {
+                const previous = merged.at(-1);
+                if (previous && range.start <= previous.end) {
+                    previous.end = Math.max(previous.end, range.end);
+                    if (range.label && !previous.labels.includes(range.label)) {
+                        previous.labels.push(range.label);
+                    }
+                } else {
+                    merged.push({
+                        start: range.start,
+                        end: range.end,
+                        labels: range.label ? [range.label] : [],
+                    });
+                }
+            }
+
+            container.append(document.createTextNode('"'));
+            let cursor = 0;
+            for (const range of merged) {
+                if (cursor < range.start) {
+                    container.append(document.createTextNode(
+                        JSON.stringify(value.slice(cursor, range.start)).slice(1, -1)
+                    ));
+                }
+                const mark = document.createElement("mark");
+                mark.textContent = JSON.stringify(
+                    value.slice(range.start, range.end)
+                ).slice(1, -1);
+                if (range.labels.length) {
+                    mark.title = `Detected as: ${range.labels.join(", ")}`;
+                }
+                container.append(mark);
+                cursor = range.end;
+            }
+            if (cursor < value.length) {
+                container.append(document.createTextNode(
+                    JSON.stringify(value.slice(cursor)).slice(1, -1)
+                ));
+            }
+            container.append(document.createTextNode('"'));
+        }
+
+        function appendResponseJson(container, value, depth = 0, spans = []) {
+            if (typeof value === "string") {
+                appendJsonString(container, value, spans);
+                return;
+            }
+            if (value === null || typeof value !== "object") {
+                container.append(document.createTextNode(JSON.stringify(value)));
+                return;
+            }
+
+            const entries = Array.isArray(value)
+                ? value.map((item, index) => [index, item])
+                : Object.entries(value).filter(
+                    ([key]) => !key.startsWith("__pii_guardrail_")
+                );
+            const isArray = Array.isArray(value);
+            const opening = isArray ? "[" : "{";
+            const closing = isArray ? "]" : "}";
+            if (!entries.length) {
+                container.append(document.createTextNode(opening + closing));
+                return;
+            }
+            container.append(document.createTextNode(opening + "\n"));
+            entries.forEach(([key, item], index) => {
+                container.append(document.createTextNode("  ".repeat(depth + 1)));
+                if (!isArray) {
+                    container.append(document.createTextNode(
+                        JSON.stringify(key) + ": "
+                    ));
+                }
+                const childSpans = !isArray && key === "content"
+                    ? value.__pii_guardrail_content_spans
+                    : !isArray && key === "arguments"
+                        ? value.__pii_guardrail_spans
+                        : [];
+                appendResponseJson(container, item, depth + 1, childSpans);
+                container.append(document.createTextNode(
+                    index < entries.length - 1 ? ",\n" : "\n"
+                ));
+            });
+            container.append(document.createTextNode("  ".repeat(depth) + closing));
+        }
+
+        async function refreshChatLogs() {
+            if (
+                dashboard.classList.contains("hidden")
+                || chatLogsRefreshInProgress
+            ) return;
+
+            chatLogsRefreshInProgress = true;
+            try {
+                const headers = chatLogsVersion
+                    ? { "If-None-Match": chatLogsVersion }
+                    : {};
+                const response = await fetch("/api/ui/logs", {
+                    cache: "no-store",
+                    headers,
+                });
+                if (response.status === 304) return;
+                const result = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(result.detail || "Request failed");
+                const version = response.headers.get("ETag");
+                if (!Array.isArray(result.logs) || !version) {
+                    throw new Error("The chat log response was invalid.");
+                }
+                chatLogsVersion = version;
+                chatLogs = result.logs;
+                const selected = chatLogs.find((entry) => entry.id === selectedChatLogId);
+                if (!selected) {
+                    selectedChatLogId = chatLogs[0]?.id ?? null;
+                }
+                renderChatLogs();
+                const selectedEntry = chatLogs.find((entry) => entry.id === selectedChatLogId);
+                if (selectedEntry) selectChatLog(selectedEntry);
+            } catch (error) {
+                if (error.message === "UI authentication required") {
+                    showLogin("Your session expired. Enter the key again.");
+                } else {
+                    logsListStatus.textContent = "Unable to refresh chat logs: " + error.message;
+                }
+            } finally {
+                chatLogsRefreshInProgress = false;
+            }
+        }
+
+        window.setInterval(() => {
+            if (
+                !dashboard.classList.contains("hidden")
+                && logsTab.getAttribute("aria-selected") === "true"
+            ) {
+                void refreshChatLogs();
+            }
+        }, 1000);
 
         themeToggle.checked = document.documentElement.dataset.theme === "dark";
         themeToggle.addEventListener("change", () => {
@@ -1893,6 +2355,10 @@ UI_PAGE = r"""<!doctype html>
                     requestJson("/api/ui/config"),
                     requestJson("/api/ui/stats")
                 ]);
+                if (!dashboardInitialized) {
+                    await requestJson("/api/ui/logs/clear", { method: "POST" });
+                    dashboardInitialized = true;
+                }
                 loadedConfig = config;
                 renderSettings(loadedConfig);
                 renderGliner2Labels(loadedConfig);
@@ -1901,14 +2367,9 @@ UI_PAGE = r"""<!doctype html>
                 document.querySelector("#vllm-api-key").value = config.VLLM_API_KEY || "";
                 document.querySelector("#proxy-api-key-preview").textContent = config.PROXY_API_KEY_PREVIEW || "Not configured";
                 const proxyKeyMissing = config.PROXY_API_KEY_PREVIEW === "Not configured";
-                const appSettingsContent = document.querySelector("#application-settings-content");
-                const appSettingsToggle = document.querySelector('[aria-controls="application-settings-content"]');
                 document.querySelector("#proxy-api-key-warning").hidden = !proxyKeyMissing;
                 if (proxyKeyMissing) {
-                    appSettingsContent.hidden = false;
-                    appSettingsToggle.setAttribute("aria-expanded", "true");
-                    appSettingsToggle.textContent = "Collapse";
-                    appSettingsToggle.setAttribute("aria-label", "Collapse Application settings");
+                    activateSettingsTab(document.querySelector("#application-settings-tab"));
                 }
                 renderStats(stats);
                 loginView.classList.add("hidden");
@@ -1956,9 +2417,8 @@ UI_PAGE = r"""<!doctype html>
                     config.safety_checks = {};
                 }
                 const baseUrlValue = normalizeVllmBaseUrl(document.querySelector("#vllm-base-url").value);
-                const apiKeyValue = document.querySelector("#vllm-api-key").value.trim();
                 config.VLLM_BASE_URL = baseUrlValue;
-                config.VLLM_API_KEY = apiKeyValue;
+                config.VLLM_API_KEY = loadedConfig.VLLM_API_KEY || "";
                 for (const row of settingsContainer.querySelectorAll(".pii-row")) {
                     const entry = config.checks[row.dataset.configKey];
                     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
@@ -2031,16 +2491,18 @@ UI_PAGE = r"""<!doctype html>
         let tokenizationTestRevision = 0;
         tokenizationTestInput.addEventListener("input", () => {
             tokenizationTestRevision += 1;
-            tokenizationTestOutput.value = "";
-            tokenizationTestSafetyOutput.value = "";
+            tokenizationTestButton.hidden = false;
+            tokenizationTestOutput.textContent = "";
+            tokenizationTestSafetyOutput.textContent = "";
             tokenizationTestStatus.textContent = "";
             tokenizationTestStatus.dataset.state = "";
         });
-        tokenizationTestInput.addEventListener("blur", async () => {
+        tokenizationTestButton.addEventListener("click", async () => {
             const text = tokenizationTestInput.value;
             const revision = ++tokenizationTestRevision;
-            tokenizationTestOutput.value = "";
-            tokenizationTestSafetyOutput.value = "";
+            tokenizationTestButton.hidden = true;
+            tokenizationTestOutput.textContent = "";
+            tokenizationTestSafetyOutput.textContent = "";
             tokenizationTestStatus.textContent = "";
             tokenizationTestStatus.dataset.state = "";
             if (!text) return;
@@ -2060,11 +2522,11 @@ UI_PAGE = r"""<!doctype html>
                     }),
                 });
                 if (revision !== tokenizationTestRevision) return;
-                tokenizationTestOutput.value = result.tokenized;
+                tokenizationTestOutput.textContent = result.tokenized;
                 const safetyResults = result.safety || {};
                 const hasEnabledSafetyChecks = Object.values(config.safety_checks)
                     .some((check) => check.enabled);
-                tokenizationTestSafetyOutput.value = Object.keys(safetyResults).length
+                tokenizationTestSafetyOutput.textContent = Object.keys(safetyResults).length
                     ? JSON.stringify(safetyResults, null, 2)
                     : hasEnabledSafetyChecks
                         ? "No classifications returned."
@@ -2239,6 +2701,44 @@ UI_PAGE = r"""<!doctype html>
             }
         });
 
+        document.querySelector("#save-vllm-api-key-button").addEventListener("click", async (event) => {
+            const button = event.currentTarget;
+            const apiKeyInput = document.querySelector("#vllm-api-key");
+            const apiKeyStatus = document.querySelector("#vllm-api-key-status");
+            const checkModelsButton = document.querySelector("#check-models-button");
+            if (floatingSaveButton.disabled) {
+                apiKeyStatus.textContent = "Wait for the current operation to finish before saving the vLLM API key.";
+                apiKeyStatus.dataset.state = "error";
+                return;
+            }
+            const apiKey = apiKeyInput.value.trim();
+            button.disabled = true;
+            apiKeyInput.disabled = true;
+            checkModelsButton.disabled = true;
+            floatingSaveButton.disabled = true;
+            apiKeyStatus.textContent = "";
+            apiKeyStatus.dataset.state = "";
+            try {
+                await requestJson("/api/ui/vllm-api-key", {
+                    method: "PUT",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ VLLM_API_KEY: apiKey })
+                });
+                loadedConfig.VLLM_API_KEY = apiKey;
+                apiKeyInput.value = apiKey;
+                apiKeyStatus.textContent = "vLLM API key saved.";
+                apiKeyStatus.dataset.state = "success";
+            } catch (error) {
+                apiKeyStatus.textContent = error.message;
+                apiKeyStatus.dataset.state = "error";
+            } finally {
+                button.disabled = false;
+                apiKeyInput.disabled = false;
+                checkModelsButton.disabled = false;
+                floatingSaveButton.disabled = false;
+            }
+        });
+
         document.querySelector("#check-models-button").addEventListener("click", async (event) => {
             const button = event.currentTarget;
             const baseUrlInput = document.querySelector("#vllm-base-url");
@@ -2250,6 +2750,7 @@ UI_PAGE = r"""<!doctype html>
             button.disabled = true;
             baseUrlInput.disabled = true;
             apiKeyInput.disabled = true;
+            document.querySelector("#save-vllm-api-key-button").disabled = true;
             floatingSaveButton.disabled = true;
             try {
                 const baseUrl = normalizeVllmBaseUrl(baseUrlInput.value);
@@ -2275,6 +2776,7 @@ UI_PAGE = r"""<!doctype html>
                 button.disabled = false;
                 baseUrlInput.disabled = false;
                 apiKeyInput.disabled = false;
+                document.querySelector("#save-vllm-api-key-button").disabled = false;
                 floatingSaveButton.disabled = false;
             }
         });
@@ -2860,6 +3362,36 @@ async def put_ui_proxy_key(request: Request):
     )
 
 
+@app.put("/api/ui/vllm-api-key")
+async def put_ui_vllm_api_key(request: Request):
+    global VLLM_API_KEY
+
+    check_ui_auth(request)
+    body = await read_request_body_limited(request, 1024)
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(
+            status_code=400, detail="vLLM API key must be valid JSON"
+        )
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=400, detail="vLLM API key request must be a JSON object"
+        )
+    api_key = payload.get("VLLM_API_KEY")
+    if not isinstance(api_key, str):
+        raise HTTPException(
+            status_code=400, detail="VLLM_API_KEY must be a string"
+        )
+
+    api_key = api_key.strip()
+    config = read_ui_config()
+    config["VLLM_API_KEY"] = api_key
+    save_ui_config(config)
+    VLLM_API_KEY = api_key
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/ui/stats")
 async def get_ui_stats(request: Request):
     check_ui_auth(request)
@@ -2918,6 +3450,29 @@ async def reset_ui_stats(request: Request):
     return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/ui/logs")
+async def get_ui_logs(request: Request):
+    check_ui_auth(request)
+    etag = f'"{CHAT_LOG_VERSION}"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(
+            status_code=304,
+            headers={"Cache-Control": "no-store", "ETag": etag},
+        )
+    return JSONResponse(
+        {"logs": list(reversed(CHAT_LOGS))},
+        headers={"Cache-Control": "no-store", "ETag": etag},
+    )
+
+
+@app.post("/api/ui/logs/clear")
+async def clear_ui_logs(request: Request):
+    check_ui_auth(request)
+    CHAT_LOGS.clear()
+    mark_chat_logs_changed()
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -2937,6 +3492,7 @@ async def stream_chat_completion(
     token_vault: TokenVault,
     prompt_text: str = "",
     safety_checks: Dict[str, Any] | None = None,
+    response_capture: Dict[str, Any] | None = None,
 ):
     """
     Restore tokens incrementally while preserving OpenAI-style SSE chunks.
@@ -3012,13 +3568,24 @@ async def stream_chat_completion(
             if choice_index in moderated_choices:
                 continue
             response_text = response_texts.get(choice_index, "")
-            audit_response_pii(response_text)
+            content_spans = audit_response_pii(response_text)
+            tool_spans = {}
             for (
                 tool_choice_index,
-                _tool_index,
+                tool_index,
             ), arguments in response_tool_args.items():
                 if tool_choice_index == choice_index:
-                    audit_response_pii(arguments)
+                    tool_spans[tool_index] = audit_response_pii(arguments)
+            if response_capture is not None:
+                for choice in response_capture.get("choices", []):
+                    if choice.get("index") != choice_index:
+                        continue
+                    if content_spans:
+                        choice["__pii_guardrail_content_spans"] = content_spans
+                    for tool_call in choice.get("tool_call_arguments", []):
+                        spans = tool_spans.get(tool_call.get("index"), [])
+                        if spans:
+                            tool_call["__pii_guardrail_spans"] = spans
             moderate_safety_text(
                 response_text,
                 ACTIVE_SAFETY_CHECKS if safety_checks is None else safety_checks,
@@ -3028,6 +3595,31 @@ async def stream_chat_completion(
                 choice_index,
             )
             moderated_choices.add(choice_index)
+
+    def update_response_capture() -> None:
+        if response_capture is None:
+            return
+        choice_indexes = sorted(
+            set(response_texts)
+            | {choice_index for choice_index, _tool_index in response_tool_args}
+        )
+        choices = []
+        for choice_index in choice_indexes:
+            logged_choice = {
+                "index": choice_index,
+                "content": response_texts.get(choice_index, ""),
+            }
+            tool_arguments = [
+                {"index": tool_index, "arguments": arguments}
+                for (response_choice_index, tool_index), arguments
+                in sorted(response_tool_args.items())
+                if response_choice_index == choice_index
+            ]
+            if tool_arguments:
+                logged_choice["tool_call_arguments"] = tool_arguments
+            choices.append(logged_choice)
+        response_capture.clear()
+        response_capture["choices"] = choices
 
     async def handle_raw_event(raw_event: bytes):
         nonlocal metadata, done_seen
@@ -3044,6 +3636,7 @@ async def stream_chat_completion(
 
         data = b"\n".join(data_lines).decode("utf-8", errors="replace")
         if data.strip() == "[DONE]":
+            update_response_capture()
             moderate_completed_responses()
             async for output in flush_all():
                 yield output
@@ -3157,6 +3750,7 @@ async def stream_chat_completion(
                 async for output in flush_choice(choice_index):
                     yield output
 
+        update_response_capture()
         event, _ = restore_json(event, token_vault)
         # Forward the event with restored stable text and buffered tool arguments.
         yield sse_encode(event)
@@ -3196,6 +3790,7 @@ def redact_upstream_url_for_logging(url: httpx.URL) -> str:
 async def proxy_v1(
     api_path: str, request: Request, authorization: str | None = Header(default=None)
 ):
+    global CHAT_LOG_SEQUENCE
     check_proxy_auth(authorization)
 
     analyze_pii = (
@@ -3207,6 +3802,7 @@ async def proxy_v1(
     inbound_counts = Counter()
     prompt_text = ""
     safety_checks = ACTIVE_SAFETY_CHECKS
+    chat_log_entry: Dict[str, Any] | None = None
 
     if analyze_pii and body_bytes:
         try:
@@ -3214,6 +3810,15 @@ async def proxy_v1(
             prompt_text = moderate_prompt(payload, safety_checks)
             payload, inbound_counts = tokenize_chat_messages(payload, token_vault)
             outgoing_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            chat_log_entry = {
+                "id": CHAT_LOG_SEQUENCE,
+                "title": first_chat_prompt(payload),
+                "request": json.loads(outgoing_body),
+                "response": None,
+            }
+            CHAT_LOG_SEQUENCE += 1
+            CHAT_LOGS.append(chat_log_entry)
+            mark_chat_logs_changed()
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise HTTPException(
                 status_code=400, detail="Request body must be valid JSON"
@@ -3246,9 +3851,6 @@ async def proxy_v1(
             request.method, target_url, headers=headers, content=outgoing_body
         )
         upstream_url_for_log = redact_upstream_url_for_logging(upstream_request.url)
-        if analyze_pii:
-            debug_log_downstream_request(outgoing_body)
-
         # CRITICAL: stream=True prevents httpx from buffering the
         # complete response before returning it.
         upstream = await client.send(upstream_request, stream=is_stream)
@@ -3265,6 +3867,9 @@ async def proxy_v1(
         # Handle upstream errors, including errors that might contain PII.
         if upstream.status_code >= 400:
             error_body = await upstream.aread()
+            if chat_log_entry is not None:
+                chat_log_entry["response"] = response_payload_for_log(error_body)
+                mark_chat_logs_changed()
             error_headers = client_response_headers(upstream.headers)
             await upstream.aclose()
             await client.aclose()
@@ -3283,7 +3888,6 @@ async def proxy_v1(
                 client_response = JSONResponse(
                     status_code=upstream.status_code, content=safe_payload
                 )
-                debug_log_client_response(client_response.body)
                 return client_response
             except Exception:
                 # Unknown error payload; don't corrupt bytes by decoding+replace.
@@ -3296,7 +3900,6 @@ async def proxy_v1(
                         status_code=upstream.status_code,
                         media_type="text/plain",
                     )
-                    debug_log_client_response(client_response.body)
                     return client_response
                 except UnicodeDecodeError:
                     client_response = Response(
@@ -3304,7 +3907,6 @@ async def proxy_v1(
                         status_code=upstream.status_code,
                         media_type="application/octet-stream",
                     )
-                    debug_log_client_response(client_response.body)
                     return client_response
 
         # Handle SSE streaming.
@@ -3334,14 +3936,21 @@ async def proxy_v1(
                 )
 
             async def event_generator():
+                response_capture: Dict[str, Any] | None = (
+                    {} if chat_log_entry is not None else None
+                )
+                if chat_log_entry is not None:
+                    chat_log_entry["response"] = response_capture
                 try:
                     async for item in stream_chat_completion(
                         upstream,
                         token_vault,
                         prompt_text,
                         safety_checks,
+                        response_capture,
                     ):
-                        debug_log_client_response(item)
+                        if chat_log_entry is not None:
+                            mark_chat_logs_changed()
                         yield item
                 except httpx.TimeoutException:
                     logging.exception("Upstream timed out during SSE streaming")
@@ -3349,7 +3958,6 @@ async def proxy_v1(
                         b'data: {"error":{"message":"Upstream timed out during streaming",'
                         b'"type":"proxy_stream_timeout"}}\\n\\n'
                     )
-                    debug_log_client_response(error_event)
                     yield error_event
                 except Exception:
                     logging.exception("Error while processing SSE stream")
@@ -3358,9 +3966,10 @@ async def proxy_v1(
                         b'data: {"error":{"message":"Proxy failed while processing the stream",'
                         b'"type":"proxy_stream_error"}}\\n\\n'
                     )
-                    debug_log_client_response(error_event)
                     yield error_event
                 finally:
+                    if chat_log_entry is not None:
+                        mark_chat_logs_changed()
                     await upstream.aclose()
                     await client.aclose()
 
@@ -3398,15 +4007,26 @@ async def proxy_v1(
                 try:
                     response_text = response_body.decode("utf-8")
                 except UnicodeDecodeError:
+                    if chat_log_entry is not None:
+                        chat_log_entry["response"] = response_payload_for_log(
+                            response_body
+                        )
+                        mark_chat_logs_changed()
                     client_response = Response(
                         content=response_body,
                         status_code=response_status,
                         media_type=response_content_type,
                         headers=response_headers,
                     )
-                    debug_log_client_response(client_response.body)
                     return client_response
-                audit_response_pii(response_text)
+                if chat_log_entry is not None:
+                    chat_log_entry["response"] = response_text
+                    mark_chat_logs_changed()
+                    chat_log_entry["response_spans"] = audit_response_pii(
+                        response_text
+                    )
+                else:
+                    audit_response_pii(response_text)
                 restored_text, _ = token_vault.restore_text(response_text)
                 client_response = Response(
                     content=restored_text,
@@ -3414,18 +4034,24 @@ async def proxy_v1(
                     media_type=response_content_type,
                     headers=response_headers,
                 )
-                debug_log_client_response(client_response.body)
                 return client_response
+            if chat_log_entry is not None:
+                chat_log_entry["response"] = response_payload_for_log(response_body)
+                mark_chat_logs_changed()
             client_response = Response(
                 content=response_body,
                 status_code=response_status,
                 media_type=response_content_type,
                 headers=response_headers,
             )
-            debug_log_client_response(client_response.body)
             return client_response
 
-        audit_response_pii_payload(response_payload)
+        response_spans = audit_response_pii_payload(response_payload)
+        if chat_log_entry is not None:
+            chat_log_entry["response"] = response_texts_for_log(
+                response_payload, response_spans
+            )
+            mark_chat_logs_changed()
         moderate_response_payload(response_payload, prompt_text, safety_checks)
         safe_payload, _ = restore_json(response_payload, token_vault)
         client_response = JSONResponse(
@@ -3433,7 +4059,6 @@ async def proxy_v1(
             content=safe_payload,
             headers=response_headers,
         )
-        debug_log_client_response(client_response.body)
         return client_response
 
     except httpx.TimeoutException:
