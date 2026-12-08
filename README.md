@@ -61,7 +61,8 @@ immediately to `ui-config.json`.
 Each GLiNER2 label and regex check can use **Redaction** (the default, `0`) to
 replace detected values with `[REDACTED]` without restoring them, or
 **Pseudonymisation** (`1`) to replace them with reversible tokens.
-Edits to existing checks and other settings still require Save Settings.
+Edits to existing checks and label settings are saved automatically to
+`ui-config.json` as well.
 The Logs tab displays the sanitized request payload and the assembled response text
 before token restoration for the 10 most recent chat-completion requests. Response
 text and tool-call arguments are logged for inspection but are not checked for PII.
@@ -85,31 +86,11 @@ worker may take several minutes to respond; a successful check saves the tested 
 and key automatically.
 
 Saving settings applies the upstream URL and API keys immediately and persists them
-for future starts. PII check settings take effect immediately and persist for future
-starts. The API accepts a JSON object up to 256 KB.
+for future starts. Guardrail settings save automatically as you edit, take effect
+immediately, and persist for future starts. The API accepts a JSON object up to 256 KB.
 
-### Safety moderation
-
-The Safety Moderation panel exposes the model's prompt safety, prompt toxicity,
-jailbreak detection, response safety, response toxicity, and response refusal
-classifiers. All six checks are enabled by default and can be toggled separately.
-Prompt checks run on raw user messages before PII tokenization; response checks
-run on generated answers before token restoration. Multi-label toxicity and
-jailbreak results use the model README's `0.4` classification threshold.
-
-Moderation is observational: it records classifier labels in the proxy's
-application logs, does not log the prompt or response text, and does not block or
-rewrite a chat based on their classifications. Prompt checks use raw user
-messages before tokenization. Response checks analyze the original downstream
-answer; streamed answers are checked once generation completes, after some
-content may already have reached the client. This is a useful starting point for
-measuring false positives and latency. If you later choose to block, begin with a
-prompt-side policy; blocking or replacing unsafe streamed answers requires
-buffering the response before sending it.
-
-The Tokenization Test runs enabled prompt and response safety checks against the
-sample and shows their classifications alongside the tokenized preview. The sample
-is processed locally and is not forwarded to the endpoint LLM.
+The Tokenization Test runs enabled PII checks against the sample. The sample is
+processed locally and is not forwarded to the endpoint LLM.
 
 ## Tests
 

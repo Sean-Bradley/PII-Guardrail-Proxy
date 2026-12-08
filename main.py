@@ -406,6 +406,7 @@ SAFETY_TASK_SCHEMAS: Dict[str, Any] = {
     },
     "response_refusal": ["refusal", "compliance"],
 }
+SAFETY_MODERATION_ENABLED = False
 PROMPT_SAFETY_TASKS = {
     "prompt_safety",
     "prompt_toxicity",
@@ -494,6 +495,9 @@ def moderate_safety_text(
     prompt_text: str = "",
     choice_index: int | None = None,
 ) -> Dict[str, Any]:
+    if not SAFETY_MODERATION_ENABLED:
+        return {}
+
     applicable_checks = {
         task: schema
         for task, schema in checks.items()
@@ -1096,14 +1100,6 @@ UI_PAGE = r"""<!doctype html>
         .primary:hover { background: var(--green-dark); }
         .secondary { color: var(--ink); background: var(--surface); border: 1px solid var(--line); }
         .secondary:hover { border-color: var(--green); }
-        .floating-save-button {
-            position: fixed;
-            top: 84px;
-            right: clamp(16px, 5vw, 72px);
-            z-index: 20;
-            box-shadow: 0 8px 24px var(--panel-shadow);
-        }
-        .floating-save-button[hidden] { display: none; }
         .login-submit { width: 100%; margin-top: 14px; }
         .login-note { min-height: 20px; margin: 12px 0 0; color: var(--error); font-size: 13px; }
         .lock-aside { padding: 22px 0; border-top: 3px solid var(--orange); }
@@ -1142,10 +1138,10 @@ UI_PAGE = r"""<!doctype html>
         .logs-payload { display: block; width: 100%; min-width: 0; height: 220px; min-height: 120px; flex: none; margin: 0; overflow: auto; padding: 12px; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 5px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
         .tokenization-test { margin-top: 16px; }
         .tokenization-test-fields { display: grid; gap: 14px; }
-        .tokenization-test-input-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+        .tokenization-test-input-heading { margin-bottom: 6px; }
         .tokenization-test-input-heading label { margin-bottom: 0; }
-        .tokenization-test-input-heading button { min-height: 34px; padding: 0 12px; font-size: 12px; }
-        .tokenization-test-input-heading button[hidden] { display: none; }
+        .tokenization-test-input-wrap { position: relative; }
+        .tokenization-test-input-wrap button { position: absolute; top: 8px; right: 8px; min-height: 34px; padding: 0 12px; font-size: 12px; }
         .tokenization-test textarea { min-height: 120px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; line-height: 1.5; }
         .tokenization-test-output-label { display: block; margin-bottom: 6px; }
         .tokenization-test-output {
@@ -1269,7 +1265,6 @@ UI_PAGE = r"""<!doctype html>
             </label>
         </div>
     </header>
-    <button id="floating-save-button" class="primary floating-save-button" type="button" aria-keyshortcuts="Control+S Meta+S" hidden>Save Settings</button>
     <main>
         <section id="login-view" class="lock-layout" aria-labelledby="login-title">
             <div>
@@ -1305,7 +1300,7 @@ UI_PAGE = r"""<!doctype html>
                 <button id="application-settings-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="application-settings-tabpanel" tabindex="-1">Application Settings</button>
                 <button id="guardrail-settings-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="guardrail-settings-tabpanel" tabindex="-1">Guardrail Settings</button>
                 <button id="guardrail-testing-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="guardrail-testing-tabpanel" tabindex="-1">Guardrail Testing</button>
-                <button id="logs-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="logs-tabpanel" tabindex="-1">Logs</button>
+                <button id="logs-tab" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="logs-tabpanel" tabindex="-1">Chat Logs</button>
             </div>
             <div id="dashboard-content-grid" class="content-grid">
                 <div id="dashboard-tabpanel" class="dashboard-tabpanel" role="tabpanel" aria-labelledby="dashboard-tab" tabindex="0">
@@ -1378,7 +1373,7 @@ UI_PAGE = r"""<!doctype html>
                     </section>
                 </div>
                 <div id="guardrail-settings-tabpanel" class="settings-stack" role="tabpanel" aria-labelledby="guardrail-settings-tab" tabindex="0" hidden>
-                    <section class="section" aria-labelledby="safety-checks-title">
+                    <section class="section" aria-labelledby="safety-checks-title" hidden>
                         <div class="section-head">
                             <h2 id="safety-checks-title">Safety Moderation</h2>
                             <button class="secondary panel-toggle" type="button" aria-controls="safety-check-content" aria-expanded="false" aria-label="Expand Safety Moderation" data-panel-title="Safety Moderation">Expand</button>
@@ -1387,7 +1382,7 @@ UI_PAGE = r"""<!doctype html>
                             <p class="section-note">Prompt checks run before PII tokenization; response checks analyze generated answers, including after streamed generation completes. Results are logged without message text. Unsafe classifications never block or rewrite a chat.</p>
                             <div id="safety-check-settings" class="pii-list" aria-label="Safety moderation settings"></div>
                             <div class="save-row">
-                                <span id="safety-config-note" class="save-note" role="status" aria-live="polite">Safety moderation and PII settings are saved together.</span>
+                                <span id="safety-config-note" class="save-note" role="status" aria-live="polite">Changes save automatically.</span>
                             </div>
                         </div>
                     </section>
@@ -1403,7 +1398,7 @@ UI_PAGE = r"""<!doctype html>
                             </div>
                             <div id="gliner2-label-settings" class="pii-list" aria-label="GLiNER2 label settings"></div>
                             <div class="save-row">
-                                <span id="label-config-note" class="save-note" role="status" aria-live="polite">GLiNER2 labels and regex checks are saved together.</span>
+                                <span id="label-config-note" class="save-note" role="status" aria-live="polite">Changes save automatically.</span>
                             </div>
                         </div>
                     </section>
@@ -1419,7 +1414,7 @@ UI_PAGE = r"""<!doctype html>
                             </div>
                             <div id="pii-settings" class="pii-list" aria-label="PII detection settings"></div>
                             <div class="save-row">
-                                <span id="config-note" class="save-note" role="status" aria-live="polite">GLiNER2 labels and regex checks are saved together.</span>
+                                <span id="config-note" class="save-note" role="status" aria-live="polite">Changes save automatically.</span>
                             </div>
                         </div>
                     </section>
@@ -1428,21 +1423,23 @@ UI_PAGE = r"""<!doctype html>
                     <section class="section tokenization-test" aria-labelledby="tokenization-test-title">
                         <div class="section-head">
                             <h2 id="tokenization-test-title">Tokenization Test</h2>
-                            <p class="section-note">Runs enabled PII detection and prompt/response safety checks on the sample; it is not forwarded to the endpoint LLM.</p>
+                            <p class="section-note">Runs enabled PII detection on the sample; it is not forwarded to the endpoint LLM.</p>
                         </div>
                         <div class="tokenization-test-fields">
                             <div class="setting-field">
                                 <div class="tokenization-test-input-heading">
                                     <label for="tokenization-test-input">Sample text</label>
-                                    <button id="tokenization-test-button" class="primary" type="button" hidden>Test</button>
                                 </div>
-                                <textarea id="tokenization-test-input" rows="8" placeholder="Paste sample text, then choose Test."></textarea>
+                                <div class="tokenization-test-input-wrap">
+                                    <textarea id="tokenization-test-input" rows="8" placeholder="Paste sample text, then choose Test or press Ctrl + Enter."></textarea>
+                                    <button id="tokenization-test-button" class="primary" type="button" aria-keyshortcuts="Control+Enter">Test (Ctrl + Enter)</button>
+                                </div>
                             </div>
                             <div class="setting-field">
                                 <span id="tokenization-test-output-label" class="stat-label tokenization-test-output-label">Tokenized output</span>
                                 <pre id="tokenization-test-output" class="tokenization-test-output" aria-labelledby="tokenization-test-output-label" aria-live="polite">Tokenized text will appear here after you choose Test.</pre>
                             </div>
-                            <div class="setting-field">
+                            <div class="setting-field" hidden>
                                 <span id="tokenization-test-safety-output-label" class="stat-label tokenization-test-output-label">Safety moderation results</span>
                                 <pre id="tokenization-test-safety-output" class="tokenization-test-output tokenization-test-output-safety" aria-labelledby="tokenization-test-safety-output-label" aria-live="polite">Enabled safety check results will appear here.</pre>
                             </div>
@@ -1451,7 +1448,7 @@ UI_PAGE = r"""<!doctype html>
                     </section>
                 </div>
                 <div id="logs-tabpanel" class="settings-stack logs-tabpanel" role="tabpanel" aria-labelledby="logs-tab" tabindex="0" hidden>
-                    <p class="logs-memory-note">These sanitized requests and assembled pre-restoration responses are held temporarily in memory. They are not written to disk or external logging services. Refreshing this page clears the list.</p>
+                    <p class="logs-memory-note">Sanitized requests and assembled pre-restoration responses are held temporarily in memory. They are not written to disk or external logging services. Browser refresh clears the list.</p>
                     <div class="logs-layout">
                         <section class="section logs-list-section" aria-labelledby="logs-chats-title">
                             <div class="section-head">
@@ -1555,7 +1552,6 @@ UI_PAGE = r"""<!doctype html>
         const configNote = document.querySelector("#config-note");
         const labelConfigNote = document.querySelector("#label-config-note");
         const safetyConfigNote = document.querySelector("#safety-config-note");
-        const floatingSaveButton = document.querySelector("#floating-save-button");
         const configNotes = [configNote, labelConfigNote, safetyConfigNote];
         const themeToggle = document.querySelector("#theme-toggle");
         const modelsCheckStatus = document.querySelector("#models-check-status");
@@ -1590,6 +1586,9 @@ UI_PAGE = r"""<!doctype html>
         let loadedConfig = {};
         let pendingProxyApiKey = "";
         let settingsRevision = 0;
+        let savedSettingsRevision = 0;
+        let settingsSaveTimer = null;
+        let settingsWriteQueue = Promise.resolve();
         let regexCheckFieldId = 0;
         let dashboardInitialized = false;
         let chatLogs = [];
@@ -1601,10 +1600,21 @@ UI_PAGE = r"""<!doctype html>
             for (const note of configNotes) note.textContent = message;
         }
 
-        function markSettingsDirty() {
+        function enqueueSettingsWrite(operation) {
+            const result = settingsWriteQueue.then(operation);
+            settingsWriteQueue = result.catch(() => {});
+            return result;
+        }
+
+        function markSettingsDirty(delay = 500) {
             settingsRevision += 1;
-            floatingSaveButton.hidden = false;
+            window.clearTimeout(settingsSaveTimer);
             setConfigNote("");
+            settingsSaveTimer = window.setTimeout(() => {
+                void enqueueSettingsWrite(saveSettings).catch((error) => {
+                    setConfigNote(error.message);
+                });
+            }, delay);
         }
 
         for (const container of [
@@ -1619,7 +1629,7 @@ UI_PAGE = r"""<!doctype html>
             });
             container.addEventListener("change", (event) => {
                 if (event.target.matches("select, input[type=checkbox]")) {
-                    markSettingsDirty();
+                    markSettingsDirty(0);
                 }
             });
         }
@@ -1909,38 +1919,29 @@ UI_PAGE = r"""<!doctype html>
                 ) {
                     return;
                 }
-                if (floatingSaveButton.disabled) {
-                    setConfigNote("Wait for the current operation to finish before deleting a check.");
-                    return;
-                }
-
                 deleteButton.disabled = true;
-                floatingSaveButton.disabled = true;
                 try {
-                    await requestJson("/api/ui/checks", {
-                        method: "DELETE",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ name: key }),
+                    await enqueueSettingsWrite(async () => {
+                        await saveSettings();
+                        await requestJson("/api/ui/checks", {
+                            method: "DELETE",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ name: key }),
+                        });
+                        delete loadedConfig.checks[key];
+                        row.remove();
+                        if (!settingsContainer.querySelector(".pii-row")) {
+                            const empty = document.createElement("p");
+                            empty.className = "empty-settings";
+                            empty.textContent = "No regex checks are configured.";
+                            settingsContainer.append(empty);
+                        }
+                        setConfigNote("Regex check deleted and saved.");
                     });
-                    delete loadedConfig.checks[key];
-                    row.remove();
-                    if (!settingsContainer.querySelector(".pii-row")) {
-                        const empty = document.createElement("p");
-                        empty.className = "empty-settings";
-                        empty.textContent = "No regex checks are configured.";
-                        settingsContainer.append(empty);
-                    }
-                    const hasPendingChanges = !floatingSaveButton.hidden;
-                    setConfigNote(
-                        hasPendingChanges
-                            ? "Regex check deleted and saved. Other pending changes still need Save Settings."
-                            : "Regex check deleted and saved."
-                    );
                 } catch (error) {
                     setConfigNote(error.message);
                 } finally {
                     deleteButton.disabled = false;
-                    floatingSaveButton.disabled = false;
                 }
             });
             actions.append(enabledLabel, deleteButton);
@@ -2098,35 +2099,26 @@ UI_PAGE = r"""<!doctype html>
                 if (!window.confirm(`Delete "${key}"?`)) {
                     return;
                 }
-                if (floatingSaveButton.disabled) {
-                    setConfigNote("Wait for the current operation to finish before deleting a label.");
-                    return;
-                }
-
                 deleteButton.disabled = true;
-                floatingSaveButton.disabled = true;
                 try {
-                    await requestJson("/api/ui/labels", {
-                        method: "DELETE",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ name: key }),
+                    await enqueueSettingsWrite(async () => {
+                        await saveSettings();
+                        await requestJson("/api/ui/labels", {
+                            method: "DELETE",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ name: key }),
+                        });
+                        delete loadedConfig.gliner2_labels[key];
+                        row.remove();
+                        if (!labelSettingsContainer.querySelector(".pii-row")) {
+                            appendEmptyGliner2Labels();
+                        }
+                        setConfigNote("GLiNER2 label deleted and saved.");
                     });
-                    delete loadedConfig.gliner2_labels[key];
-                    row.remove();
-                    if (!labelSettingsContainer.querySelector(".pii-row")) {
-                        appendEmptyGliner2Labels();
-                    }
-                    const hasPendingChanges = !floatingSaveButton.hidden;
-                    setConfigNote(
-                        hasPendingChanges
-                            ? "GLiNER2 label deleted and saved. Other pending changes still need Save Settings."
-                            : "GLiNER2 label deleted and saved."
-                    );
                 } catch (error) {
                     setConfigNote(error.message);
                 } finally {
                     deleteButton.disabled = false;
-                    floatingSaveButton.disabled = false;
                 }
             });
             actions.append(enabledLabel, deleteButton);
@@ -2252,73 +2244,10 @@ UI_PAGE = r"""<!doctype html>
             }
         });
 
-        async function saveSettings() {
-            if (floatingSaveButton.hidden || floatingSaveButton.disabled) return;
-            const saveRevision = settingsRevision;
-            floatingSaveButton.disabled = true;
-            setConfigNote("");
-            try {
-                const config = structuredClone(loadedConfig);
-                if (!config.checks || typeof config.checks !== "object" || Array.isArray(config.checks)) {
-                    throw new Error("Configuration is missing a checks object.");
-                }
-                if (!config.gliner2_labels || typeof config.gliner2_labels !== "object"
-                    || Array.isArray(config.gliner2_labels)) {
-                    config.gliner2_labels = {};
-                }
-                if (!config.safety_checks || typeof config.safety_checks !== "object"
-                    || Array.isArray(config.safety_checks)) {
-                    config.safety_checks = {};
-                }
-                const baseUrlValue = normalizeVllmBaseUrl(document.querySelector("#vllm-base-url").value);
-                config.VLLM_BASE_URL = baseUrlValue;
-                config.VLLM_API_KEY = loadedConfig.VLLM_API_KEY || "";
-                for (const row of settingsContainer.querySelectorAll(".pii-row")) {
-                    const entry = config.checks[row.dataset.configKey];
-                    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-                    entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
-                    const regexValue = row.querySelector('[data-setting="regex"]').value;
-                    entry.regex = regexValue === "" ? null : regexValue;
-                    entry.redaction_option = Number(
-                        row.querySelector('[data-setting="redaction_option"]').value
-                    );
-                }
-                for (const row of labelSettingsContainer.querySelectorAll(".pii-row")) {
-                    const entry = config.gliner2_labels[row.dataset.configKey];
-                    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-                    entry.enabled = row.querySelector('[data-setting="enabled"]').checked;
-                    entry.redaction_option = Number(
-                        row.querySelector('[data-setting="redaction_option"]').value
-                    );
-                }
-                for (const row of safetySettingsContainer.querySelectorAll(".pii-row")) {
-                    const key = row.dataset.configKey;
-                    config.safety_checks[key] = {
-                        enabled: row.querySelector('[data-setting="enabled"]').checked,
-                    };
-                }
-                await requestJson("/api/ui/config", {
-                    method: "PUT",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify(config)
-                });
-                if (settingsRevision === saveRevision) {
-                    floatingSaveButton.hidden = true;
-                    setConfigNote("Settings saved.");
-                } else {
-                    setConfigNote("Saved. Newer changes remain unsaved.");
-                }
-            } catch (error) {
-                setConfigNote(error instanceof SyntaxError ? "Invalid JSON: " + error.message : error.message);
-            } finally {
-                floatingSaveButton.disabled = false;
-            }
-        }
-
-        function getCurrentTokenizationSettings() {
+        function getCurrentSettingsConfig() {
             const config = structuredClone(loadedConfig);
             if (!config.checks || typeof config.checks !== "object" || Array.isArray(config.checks)) {
-                config.checks = {};
+                throw new Error("Configuration is missing a checks object.");
             }
             if (!config.gliner2_labels || typeof config.gliner2_labels !== "object"
                 || Array.isArray(config.gliner2_labels)) {
@@ -2354,19 +2283,47 @@ UI_PAGE = r"""<!doctype html>
             return config;
         }
 
+        async function saveSettings() {
+            if (settingsRevision <= savedSettingsRevision) return;
+            const saveRevision = settingsRevision;
+            const config = getCurrentSettingsConfig();
+            setConfigNote("Saving settings...");
+            await requestJson("/api/ui/config", {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(config)
+            });
+            loadedConfig = config;
+            savedSettingsRevision = saveRevision;
+            setConfigNote(
+                settingsRevision === saveRevision
+                    ? "Settings saved."
+                    : "Saving newer changes..."
+            );
+        }
+
+        function getCurrentTokenizationSettings() {
+            const config = getCurrentSettingsConfig();
+            return config;
+        }
+
         let tokenizationTestRevision = 0;
         tokenizationTestInput.addEventListener("input", () => {
             tokenizationTestRevision += 1;
-            tokenizationTestButton.hidden = false;
             tokenizationTestOutput.textContent = "";
             tokenizationTestSafetyOutput.textContent = "";
             tokenizationTestStatus.textContent = "";
             tokenizationTestStatus.dataset.state = "";
         });
+        tokenizationTestInput.addEventListener("keydown", (event) => {
+            if (event.ctrlKey && event.key === "Enter" && !event.isComposing) {
+                event.preventDefault();
+                tokenizationTestButton.click();
+            }
+        });
         tokenizationTestButton.addEventListener("click", async () => {
             const text = tokenizationTestInput.value;
             const revision = ++tokenizationTestRevision;
-            tokenizationTestButton.hidden = true;
             tokenizationTestOutput.textContent = "";
             tokenizationTestSafetyOutput.textContent = "";
             tokenizationTestStatus.textContent = "";
@@ -2375,7 +2332,7 @@ UI_PAGE = r"""<!doctype html>
 
             try {
                 const startedAt = performance.now();
-                tokenizationTestStatus.textContent = "Running PII and safety checks...";
+                tokenizationTestStatus.textContent = "Running PII checks...";
                 const config = getCurrentTokenizationSettings();
                 const result = await requestJson("/api/ui/tokenize-test", {
                     method: "POST",
@@ -2423,11 +2380,6 @@ UI_PAGE = r"""<!doctype html>
         });
         regexCheckForm.addEventListener("submit", async (event) => {
             event.preventDefault();
-            if (floatingSaveButton.disabled) {
-                regexCheckDialogNote.textContent = "Wait for the current operation to finish before adding a check.";
-                regexCheckDialogNote.dataset.error = "true";
-                return;
-            }
             const name = regexCheckNameInput.value.trim();
             const pattern = regexCheckPatternInput.value;
             if (!name) {
@@ -2461,26 +2413,24 @@ UI_PAGE = r"""<!doctype html>
             const submitButton = regexCheckForm.querySelector('button[type="submit"]');
             submitButton.disabled = true;
             try {
-                await requestJson("/api/ui/checks", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ name, ...entry }),
+                await enqueueSettingsWrite(async () => {
+                    await saveSettings();
+                    await requestJson("/api/ui/checks", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ name, ...entry }),
+                    });
+                    Object.defineProperty(loadedConfig.checks, name, {
+                        value: entry,
+                        enumerable: true,
+                        configurable: true,
+                        writable: true,
+                    });
+                    settingsContainer.querySelector(".empty-settings")?.remove();
+                    settingsContainer.append(createRegexCheckRow(name, entry));
+                    setConfigNote("Regex check added and saved.");
+                    regexCheckDialog.close();
                 });
-                Object.defineProperty(loadedConfig.checks, name, {
-                    value: entry,
-                    enumerable: true,
-                    configurable: true,
-                    writable: true,
-                });
-                settingsContainer.querySelector(".empty-settings")?.remove();
-                settingsContainer.append(createRegexCheckRow(name, entry));
-                const hasPendingChanges = !floatingSaveButton.hidden;
-                setConfigNote(
-                    hasPendingChanges
-                        ? "Regex check saved. Other pending changes still need Save Settings."
-                        : "Regex check added and saved."
-                );
-                regexCheckDialog.close();
             } catch (error) {
                 regexCheckDialogNote.textContent = error.message;
                 regexCheckDialogNote.dataset.error = "true";
@@ -2505,11 +2455,6 @@ UI_PAGE = r"""<!doctype html>
         });
         gliner2LabelForm.addEventListener("submit", async (event) => {
             event.preventDefault();
-            if (floatingSaveButton.disabled) {
-                gliner2LabelDialogNote.textContent = "Wait for the current operation to finish before adding a label.";
-                gliner2LabelDialogNote.dataset.error = "true";
-                return;
-            }
             const name = gliner2LabelNameInput.value.trim();
             if (!name) {
                 gliner2LabelDialogNote.textContent = "Enter a label.";
@@ -2535,26 +2480,24 @@ UI_PAGE = r"""<!doctype html>
             const submitButton = gliner2LabelForm.querySelector('button[type="submit"]');
             submitButton.disabled = true;
             try {
-                await requestJson("/api/ui/labels", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ name, ...entry }),
+                await enqueueSettingsWrite(async () => {
+                    await saveSettings();
+                    await requestJson("/api/ui/labels", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ name, ...entry }),
+                    });
+                    Object.defineProperty(loadedConfig.gliner2_labels, name, {
+                        value: entry,
+                        enumerable: true,
+                        configurable: true,
+                        writable: true,
+                    });
+                    labelSettingsContainer.querySelector(".empty-settings")?.remove();
+                    labelSettingsContainer.append(createGliner2LabelRow(name, entry));
+                    setConfigNote("GLiNER2 label added and saved.");
+                    gliner2LabelDialog.close();
                 });
-                Object.defineProperty(loadedConfig.gliner2_labels, name, {
-                    value: entry,
-                    enumerable: true,
-                    configurable: true,
-                    writable: true,
-                });
-                labelSettingsContainer.querySelector(".empty-settings")?.remove();
-                labelSettingsContainer.append(createGliner2LabelRow(name, entry));
-                const hasPendingChanges = !floatingSaveButton.hidden;
-                setConfigNote(
-                    hasPendingChanges
-                        ? "GLiNER2 label saved. Other pending changes still need Save Settings."
-                        : "GLiNER2 label added and saved."
-                );
-                gliner2LabelDialog.close();
             } catch (error) {
                 gliner2LabelDialogNote.textContent = error.message;
                 gliner2LabelDialogNote.dataset.error = "true";
@@ -2563,29 +2506,15 @@ UI_PAGE = r"""<!doctype html>
             }
         });
 
-        floatingSaveButton.addEventListener("click", saveSettings);
-        document.addEventListener("keydown", (event) => {
-            if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
-                event.preventDefault();
-                void saveSettings();
-            }
-        });
-
         document.querySelector("#save-vllm-api-key-button").addEventListener("click", async (event) => {
             const button = event.currentTarget;
             const apiKeyInput = document.querySelector("#vllm-api-key");
             const apiKeyStatus = document.querySelector("#vllm-api-key-status");
             const checkModelsButton = document.querySelector("#check-models-button");
-            if (floatingSaveButton.disabled) {
-                apiKeyStatus.textContent = "Wait for the current operation to finish before saving the vLLM API key.";
-                apiKeyStatus.dataset.state = "error";
-                return;
-            }
             const apiKey = apiKeyInput.value.trim();
             button.disabled = true;
             apiKeyInput.disabled = true;
             checkModelsButton.disabled = true;
-            floatingSaveButton.disabled = true;
             apiKeyStatus.textContent = "";
             apiKeyStatus.dataset.state = "";
             try {
@@ -2605,7 +2534,6 @@ UI_PAGE = r"""<!doctype html>
                 button.disabled = false;
                 apiKeyInput.disabled = false;
                 checkModelsButton.disabled = false;
-                floatingSaveButton.disabled = false;
             }
         });
 
@@ -2621,7 +2549,6 @@ UI_PAGE = r"""<!doctype html>
             baseUrlInput.disabled = true;
             apiKeyInput.disabled = true;
             document.querySelector("#save-vllm-api-key-button").disabled = true;
-            floatingSaveButton.disabled = true;
             try {
                 const baseUrl = normalizeVllmBaseUrl(baseUrlInput.value);
                 modelsCheckStatus.dataset.state = "checking";
@@ -2647,7 +2574,6 @@ UI_PAGE = r"""<!doctype html>
                 baseUrlInput.disabled = false;
                 apiKeyInput.disabled = false;
                 document.querySelector("#save-vllm-api-key-button").disabled = false;
-                floatingSaveButton.disabled = false;
             }
         });
 

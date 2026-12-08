@@ -2,63 +2,63 @@
   "gliner2_labels": {
     "person": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "full_name": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "first_name": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "middle_name": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "last_name": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "date_of_birth": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "email": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "phone_number": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "address": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "street_address": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "city": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "state_or_region": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "postal_code": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "country": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "government_id": {
       "enabled": true,
-      "redaction_option": 1
+      "redaction_option": 0
     },
     "national_id_number": {
       "enabled": true,
@@ -196,22 +196,22 @@
   },
   "safety_checks": {
     "prompt_safety": {
-      "enabled": true
+      "enabled": false
     },
     "prompt_toxicity": {
-      "enabled": true
+      "enabled": false
     },
     "jailbreak_detection": {
-      "enabled": true
+      "enabled": false
     },
     "response_safety": {
-      "enabled": true
+      "enabled": false
     },
     "response_toxicity": {
-      "enabled": true
+      "enabled": false
     },
     "response_refusal": {
-      "enabled": true
+      "enabled": false
     }
   },
   "VLLM_BASE_URL": "https://api.runpod.ai/v2/XXXXXXXXXXXXXX/v1",

@@ -678,7 +678,7 @@ class DebugSettingsTests(unittest.TestCase):
         )
         self.assertIn("response_safety", active)
 
-    def test_prompt_moderation_uses_raw_user_content_and_prompt_tasks(self):
+    def test_prompt_moderation_is_disabled(self):
         class SafetyModel:
             def __init__(self):
                 self.call = None
@@ -711,14 +711,9 @@ class DebugSettingsTests(unittest.TestCase):
         prompt_text = main.moderate_prompt(payload, checks)
 
         self.assertEqual(prompt_text, "Call alice@example.com")
-        self.assertEqual(safety_model.call[0], prompt_text)
-        self.assertEqual(
-            set(safety_model.call[1]),
-            {"prompt_safety", "jailbreak_detection"},
-        )
-        self.assertEqual(safety_model.call[2], {"threshold": 0.5})
+        self.assertIsNone(safety_model.call)
 
-    def test_response_moderation_uses_response_tasks_and_prompt_context(self):
+    def test_response_moderation_is_disabled(self):
         class SafetyModel:
             def __init__(self):
                 self.calls = []
@@ -752,15 +747,9 @@ class DebugSettingsTests(unittest.TestCase):
             checks,
         )
 
-        self.assertEqual(len(safety_model.calls), 1)
-        self.assertEqual(
-            safety_model.calls[0][0],
-            "Prompt: Original prompt\nResponse: Answer",
-        )
-        self.assertEqual(set(safety_model.calls[0][1]), {"response_refusal"})
-        self.assertEqual(safety_model.calls[0][2], {"threshold": 0.5})
+        self.assertEqual(safety_model.calls, [])
 
-    def test_streamed_response_is_moderated_with_prompt_context(self):
+    def test_streamed_response_moderation_is_disabled(self):
         class SafetyModel:
             def __init__(self):
                 self.calls = []
@@ -809,11 +798,7 @@ class DebugSettingsTests(unittest.TestCase):
         output = asyncio.run(collect_stream())
 
         self.assertIn(b"Generated answer", b"".join(output))
-        self.assertEqual(
-            safety_model.calls[0][0],
-            "Prompt: Original prompt\nResponse: Generated answer",
-        )
-        self.assertEqual(set(safety_model.calls[0][1]), {"response_safety"})
+        self.assertEqual(safety_model.calls, [])
 
     def test_stream_log_captures_assembled_text_before_token_restoration(self):
         token_vault = main.TokenVault()
@@ -965,7 +950,7 @@ class DebugSettingsTests(unittest.TestCase):
         self.assertRegex(tokenized, r"\[ATTACHMENT_FILENAME_[A-Za-z0-9_-]{22}\]")
         self.assertEqual(counts, {"attachment_filename": 1})
 
-    def test_tokenization_test_runs_enabled_prompt_and_response_safety_checks(self):
+    def test_tokenization_test_does_not_run_safety_checks(self):
         class SafetyModel:
             def __init__(self):
                 self.calls = []
@@ -1013,18 +998,8 @@ class DebugSettingsTests(unittest.TestCase):
         result = json.loads(response.body)
 
         self.assertNotIn("alice@example.com", result["tokenized"])
-        self.assertEqual(
-            result["safety"],
-            {"prompt_safety": "unsafe", "response_safety": "unsafe"},
-        )
-        self.assertEqual(
-            [set(call[1]) for call in safety_model.calls],
-            [{"prompt_safety"}, {"response_safety"}],
-        )
-        self.assertEqual(safety_model.calls[0][0], "Call alice@example.com")
-        self.assertEqual(
-            safety_model.calls[1][0], "Response: Call alice@example.com"
-        )
+        self.assertEqual(result["safety"], {})
+        self.assertEqual(safety_model.calls, [])
 
     def test_streamed_response_is_not_audited_for_pii(self):
         class StreamResponse:
