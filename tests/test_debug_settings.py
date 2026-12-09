@@ -62,6 +62,10 @@ class DebugSettingsTests(unittest.TestCase):
         main.UI_CONFIG_FILE = self.config_path
         self.addCleanup(setattr, main, "UI_CONFIG_FILE", previous_path)
 
+    def test_proxy_url_has_clipboard_copy_control(self):
+        self.assertIn('id="copy-proxy-url"', main.UI_PAGE)
+        self.assertIn('navigator.clipboard.writeText(proxyUrlValue.textContent)', main.UI_PAGE)
+
     def test_removed_debug_options_are_hidden_from_ui_config(self):
         config = main.read_ui_config()
 

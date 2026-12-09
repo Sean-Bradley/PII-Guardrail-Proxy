@@ -1188,7 +1188,12 @@ UI_PAGE = r"""<!doctype html>
         .proxy-key-warning[hidden] { display: none; }
         .proxy-key-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; }
         .proxy-key-preview { overflow: hidden; color: var(--ink); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; text-overflow: ellipsis; }
-        .proxy-url-value { display: block; overflow-wrap: anywhere; color: var(--ink); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; }
+        .proxy-url-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; margin-top: 6px; }
+        .proxy-url-value { display: block; min-width: 0; overflow-wrap: anywhere; color: var(--ink); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5; }
+        .copy-icon-button { display: grid; width: 36px; min-height: 36px; flex: 0 0 auto; place-items: center; padding: 8px; }
+        .copy-icon-button svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+        .copy-icon-button[data-copied="true"] { color: var(--green); border-color: var(--green); }
+        .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
         .key-dialog { width: min(480px, calc(100vw - 32px)); padding: 22px; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
         .key-dialog::backdrop { background: rgb(0 0 0 / 55%); }
         .key-dialog h2 { margin: 0 0 8px; }
@@ -1335,7 +1340,7 @@ UI_PAGE = r"""<!doctype html>
                                 <h3 class="settings-group-title">Upstream connection</h3>
                                 <div class="connection-fields">
                                     <div class="setting-field">
-                                        <label for="vllm-base-url">vLLM Base URL</label>
+                                        <label for="vllm-base-url">OpenAI-compatible API base URL. (With <a href="https://get.runpod.io/sbcode" target="_blank">RunPod</a>; replace <code>/run</code> or <code>/runsync</code> with <code>/openai/v1</code>; other providers: use a URL ending in <code>/v1</code>)</label>
                                         <div class="connection-url-row">
                                             <input id="vllm-base-url" type="url" autocomplete="url" required>
                                             <button id="check-models-button" class="secondary" type="button">Check Models</button>
@@ -1343,7 +1348,7 @@ UI_PAGE = r"""<!doctype html>
                                         <p id="models-check-status" class="models-check-status" role="status" aria-live="polite"><span id="models-check-message"></span><span id="models-check-dots" class="progress-dots" hidden aria-hidden="true"><i></i><i></i><i></i></span></p>
                                     </div>
                                     <div class="setting-field">
-                                        <label for="vllm-api-key">vLLM API Key (optional)</label>
+                                        <label for="vllm-api-key">Bearer API Key (required for RunPod; optional for other providers)</label>
                                         <div class="connection-url-row">
                                             <input id="vllm-api-key" type="password" autocomplete="new-password">
                                             <button id="save-vllm-api-key-button" class="primary" type="button">Save</button>
@@ -1357,7 +1362,16 @@ UI_PAGE = r"""<!doctype html>
                                 <div class="connection-fields">
                                     <div class="setting-field">
                                         <span class="stat-label">Proxy URL</span>
-                                        <code id="proxy-url" class="proxy-url-value"></code>
+                                        <div class="proxy-url-row">
+                                            <code id="proxy-url" class="proxy-url-value"></code>
+                                            <button id="copy-proxy-url" class="copy-icon-button secondary" type="button" aria-label="Copy Proxy URL" title="Copy Proxy URL">
+                                                <svg viewBox="0 0 24 24" aria-hidden="true">
+                                                    <rect x="9" y="9" width="11" height="11" rx="2"></rect>
+                                                    <path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3"></path>
+                                                </svg>
+                                            </button>
+                                        </div>
+                                        <span id="copy-proxy-url-status" class="visually-hidden" role="status" aria-live="polite"></span>
                                     </div>
                                     <div class="setting-field">
                                         <span class="stat-label">Proxy API Key</span>
@@ -1566,7 +1580,10 @@ UI_PAGE = r"""<!doctype html>
         proxyUrl.pathname = proxyUrl.pathname.replace(/\/+$/, "") + "/v1";
         proxyUrl.search = "";
         proxyUrl.hash = "";
-        document.querySelector("#proxy-url").textContent = proxyUrl.toString();
+        const proxyUrlValue = document.querySelector("#proxy-url");
+        const copyProxyUrlButton = document.querySelector("#copy-proxy-url");
+        const copyProxyUrlStatus = document.querySelector("#copy-proxy-url-status");
+        proxyUrlValue.textContent = proxyUrl.toString();
         const proxyKeyDialog = document.querySelector("#proxy-key-dialog");
         const generatedProxyKey = document.querySelector("#generated-proxy-key");
         const proxyKeyDialogNote = document.querySelector("#proxy-key-dialog-note");
@@ -2604,6 +2621,35 @@ UI_PAGE = r"""<!doctype html>
             } catch {
                 proxyKeyDialogNote.textContent = "Copy failed. Select and copy the key manually.";
                 proxyKeyDialogNote.dataset.error = "true";
+            }
+        });
+
+        copyProxyUrlButton.addEventListener("click", async () => {
+            try {
+                if (navigator.clipboard && window.isSecureContext) {
+                    await navigator.clipboard.writeText(proxyUrlValue.textContent);
+                } else {
+                    const textarea = document.createElement("textarea");
+                    textarea.value = proxyUrlValue.textContent;
+                    textarea.setAttribute("readonly", "");
+                    textarea.style.position = "fixed";
+                    textarea.style.opacity = "0";
+                    document.body.appendChild(textarea);
+                    textarea.select();
+                    const copied = document.execCommand("copy");
+                    textarea.remove();
+                    if (!copied) throw new Error("Copy failed");
+                }
+                copyProxyUrlButton.dataset.copied = "true";
+                copyProxyUrlButton.title = "Copied";
+                copyProxyUrlStatus.textContent = "Proxy URL copied to clipboard.";
+                window.setTimeout(() => {
+                    copyProxyUrlButton.removeAttribute("data-copied");
+                    copyProxyUrlButton.title = "Copy Proxy URL";
+                    copyProxyUrlStatus.textContent = "";
+                }, 2000);
+            } catch {
+                copyProxyUrlStatus.textContent = "Copy failed. Select and copy the Proxy URL manually.";
             }
         });
 

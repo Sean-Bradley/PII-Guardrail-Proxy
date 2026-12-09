@@ -24,6 +24,10 @@
       "enabled": true,
       "redaction_option": 0
     },
+    "age": {
+      "enabled": true,
+      "redaction_option": 0
+    },
     "email": {
       "enabled": true,
       "redaction_option": 0
@@ -214,7 +218,7 @@
       "enabled": false
     }
   },
-  "VLLM_BASE_URL": "https://api.runpod.ai/v2/XXXXXXXXXXXXXX/v1",
+  "VLLM_BASE_URL": "https://api.runpod.ai/v2/XXXXXXXXXXXXXX/openai/v1",
   "VLLM_API_KEY": "",
   "PROXY_API_KEY": ""
 }
