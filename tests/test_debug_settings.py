@@ -85,6 +85,24 @@ class DebugSettingsTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 503)
         self.assertIn("Generate and save a key", raised.exception.detail)
 
+    def test_ui_access_key_placeholder_disables_ui_authentication(self):
+        previous_key = main.UI_ACCESS_KEY
+        self.addCleanup(setattr, main, "UI_ACCESS_KEY", previous_key)
+
+        class Request:
+            cookies = {}
+
+        for key in ("", "CHANGE_ME"):
+            with self.subTest(key=key):
+                main.UI_ACCESS_KEY = key
+                with self.assertRaises(main.HTTPException) as auth_error:
+                    main.check_ui_auth(Request())
+                self.assertEqual(auth_error.exception.status_code, 503)
+
+                with self.assertRaises(main.HTTPException) as login_error:
+                    asyncio.run(main.ui_login(Request()))
+                self.assertEqual(login_error.exception.status_code, 503)
+
     def test_saving_proxy_key_enables_proxy_authentication(self):
         class RequestBody:
             def __init__(self, body):

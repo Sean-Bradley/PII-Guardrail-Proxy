@@ -191,7 +191,7 @@ model = GLiNER2.from_pretrained(
 # Configuration
 # ---------------------------------------------------------------------------
 configured_vllm_base_url = STARTUP_UI_CONFIG.get(
-    "VLLM_BASE_URL", os.getenv("VLLM_BASE_URL", "http://localhost:8000/v1")
+    "VLLM_BASE_URL", os.getenv("VLLM_BASE_URL", "http://localhost:8000/openai/v1")
 )
 if (
     not isinstance(configured_vllm_base_url, str)
@@ -844,9 +844,13 @@ def make_ui_session(expires_at: int) -> str:
     return f"{expires_at}.{signature}"
 
 
-def check_ui_auth(request: Request) -> None:
-    if not UI_ACCESS_KEY:
+def require_ui_access_key() -> None:
+    if not UI_ACCESS_KEY or UI_ACCESS_KEY == "CHANGE_ME":
         raise HTTPException(status_code=503, detail="UI_ACCESS_KEY is not configured")
+
+
+def check_ui_auth(request: Request) -> None:
+    require_ui_access_key()
     session = request.cookies.get("pii_ui_session", "")
     try:
         expires_text, supplied_signature = session.split(".", 1)
@@ -1577,7 +1581,7 @@ UI_PAGE = r"""<!doctype html>
         const tokenizationTestStatus = document.querySelector("#tokenization-test-status");
         const tokenizationTestButton = document.querySelector("#tokenization-test-button");
         const proxyUrl = new URL(window.location.href);
-        proxyUrl.pathname = proxyUrl.pathname.replace(/\/+$/, "") + "/v1";
+        proxyUrl.pathname = proxyUrl.pathname.replace(/\/+$/, "") + "/openai/v1";
         proxyUrl.search = "";
         proxyUrl.hash = "";
         const proxyUrlValue = document.querySelector("#proxy-url");
@@ -2728,8 +2732,7 @@ async def favicon():
 
 @app.post("/ui/login")
 async def ui_login(request: Request):
-    if not UI_ACCESS_KEY:
-        raise HTTPException(status_code=503, detail="UI_ACCESS_KEY is not configured")
+    require_ui_access_key()
     try:
         body = await read_request_body_limited(request, 4096)
         payload = json.loads(body)
@@ -3615,7 +3618,7 @@ def redact_upstream_url_for_logging(url: httpx.URL) -> str:
     return f"{safe_url_text}?[redacted]" if has_query else safe_url_text
 
 
-@app.api_route("/v1/{api_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+@app.api_route("/openai/v1/{api_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 async def proxy_v1(
     api_path: str, request: Request, authorization: str | None = Header(default=None)
 ):

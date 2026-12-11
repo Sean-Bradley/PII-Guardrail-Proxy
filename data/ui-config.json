@@ -6,7 +6,7 @@
     },
     "full_name": {
       "enabled": true,
-      "redaction_option": 0
+      "redaction_option": 1
     },
     "first_name": {
       "enabled": true,
@@ -34,7 +34,7 @@
     },
     "phone_number": {
       "enabled": true,
-      "redaction_option": 0
+      "redaction_option": 1
     },
     "address": {
       "enabled": true,
@@ -46,7 +46,7 @@
     },
     "city": {
       "enabled": true,
-      "redaction_option": 0
+      "redaction_option": 1
     },
     "state_or_region": {
       "enabled": true,
