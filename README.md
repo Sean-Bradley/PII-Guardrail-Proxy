@@ -4,7 +4,7 @@ A PII/PHI stripping proxy for OpenAI-compatible LLM endpoints. It has a client-f
 a separate upstream bearer token, reversible request-scoped PII tokenization,
 metadata-only audit logs, and SSE support for chat completions.
 
-## Get Started
+## Getting Started
 
 ### 1. Create a serverless/public endpoint
 In [Runpod](https://get.runpod.io/sbcode), create a custom serverless endpoint, or use one of the already created public endpoints.
@@ -15,7 +15,7 @@ Generate and copy your API key somewhere safe for later.
 
 ![alt text](assets/{9F56C0DA-A8BF-4093-90A1-4A60A3A5BE03}.png)
 
-> Note that if you create your API key in the `Runpod` -> `Secrets` -> `ApI Keys` form manually, then enable `read` and `write` for serverless endpoints.
+> Note that if you created your API key in the `Runpod` --> `Secrets` --> `ApI Keys` manually, then enable `read` and `write` for serverless endpoints.
 
 ### 3. Get Endpoint URL
 
@@ -41,39 +41,61 @@ The workload should show the PII Guardrail Proxy.
 ![alt text](assets/{79731E6B-8EB8-42BD-BBEC-9DDE9F4E13B8}.png)
 
 
-Press the `Set Overrides` option --> Environment variables. 
+Press the `Set Overrides`, scroll down to `Environment variables`. 
 
-And change the value of `UI_ACCESS_KEY` to some password that you will need to access the PII Guardrail Proxy UI.
+And change the value of `UI_ACCESS_KEY` to some random password. You will need this to access the PII Guardrail Proxy UI later.
 
 ![alt text](assets/{87C62FD1-FB11-406E-8D47-B83FDEAE0104}.png)
 
+Select a `Region` that matches your data compliance needs.
 
-Select a `Region` that matches you data compliance requirements.
-
-Seclect a CPU -> 5GHz (minimum 2vCPU), Compute Optimized.
+Seclect a `CPU` --> `5GHz` (minimum 2vCPU), `Compute Optimized`.
 
 Press `Deploy Pod`. 
 
-It will take a few minutes to start the first time. Go to the connect tab, and press the `pii-guardrail` link. This is the URL of your PII Proxy UI. You will need to use your `UI_ACCESS_KEY` to enter.
+It will take a few minutes to start the first time. 
+
+Once started, go to the connect tab, and press the `pii-guardrail` link. 
 
 ![alt text](assets/{1A5DC77D-CD93-4863-9462-5D02283FEA07}.png)
+
+The URL in your browser is your PII Proxy UI. 
+
+You will need to use your `UI_ACCESS_KEY` to enter.
+
+### 5. Configure Proxy --> Serverless
 
 Copy your corrected endpoint URL from step 3 above, and your generated API key from step 2 into the `Application settings` form.
    
 ![alt text](assets/{12A215E5-7EAA-4D2F-B418-D9ED2D7E6DCB}.png)
 
-Press "Save" and then "Check Models". You should see a response indicating the model name configured at your endpoint.
+Press "Save" and then "Check Models". 
+
+You should see a response indicating the model name configured at your endpoint.
 
 ![alt text](assets/{6727FD0A-95DD-4C8C-B3E3-B7827448C6B9}.png)
 
 > Note that it can take several minutes for a serverless endpoint to respond while it downloads your chosen LLM model from huggingface. To prevent a serverless endpoint from going back into `idle` state, which will cause the download to happen again each time you wake it, edit it and set its `Active workers` to minimum `1`.
 
-The proxy is now connected to your serverless endpoint. Now set-up the LLM Chat Client. You can use [https://chat.sbcode.net](https://chat.sbcode.net) or run it locally either through a local webserver, or the desktop client. Visit [https://github.com/Sean-Bradley/SBCODE-Chat-Client](https://github.com/Sean-Bradley/SBCODE-Chat-Client) for more info.
+### 6. Configure LLM Chat Client --> Proxy
 
-Open the settigs tab. You will need the openai compatible URL of your PII proxy and a seperated API key. 
+The proxy is now connected to your serverless endpoint. 
+
+Now set-up the LLM Chat Client. 
+
+You can use [https://chat.sbcode.net](https://chat.sbcode.net) or run it locally either through a local webserver, or the desktop client. 
+
+Visit [https://github.com/Sean-Bradley/SBCODE-Chat-Client](https://github.com/Sean-Bradley/SBCODE-Chat-Client) for more info.
+
+Open the settigs tab. 
+
+You will need the openai compatible URL of your PII proxy and a seperated API key. 
+
 ![alt text](assets/{BA15F304-F639-4F09-AB86-51EF3A6B5576}.png)
 
-You can get these from the PII Guardrail Application settings form. The `Proxy URL` is presented to you already, and you should generate, copy & save a new key.
+You can get these from the PII Guardrail Application settings form. 
+
+The `Proxy URL` is presented to you already, and you should generate, copy & save a new key.
 
 ![alt text](assets/{D7AE03D5-7073-4947-BCAB-350B8E2F4B09}.png)
 
@@ -81,9 +103,11 @@ Add these values to the Chat UI and press `Detect Models`
 
 ![alt text](assets/{4F67F9D3-B36B-4CE3-B99C-004C8ABFF157}.png)
 
-If you configured everything correctly, your chats should now have any detected PII/PHI redacted. Note that readaction is not a 100% guarantee, you may have to tweak settings to closer match your use cases.
+If you configured everything correctly, your chats should now have any detected PII/PHI redacted. 
 
-![alt text](assets/{8502986B-15EE-46E1-B8F3-9F2C2935EF1A}.png)
+> Note that readaction is not a 100% guarantee, you may have to tweak settings to closer match your use cases and data.
+
+![Example of Chat redaction](assets/{8502986B-15EE-46E1-B8F3-9F2C2935EF1A}.png)
 
 ## Files
 
