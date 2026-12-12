@@ -40,7 +40,6 @@ The workload should show the PII Guardrail Proxy.
 
 ![alt text](assets/{79731E6B-8EB8-42BD-BBEC-9DDE9F4E13B8}.png)
 
-
 Press the `Set Overrides`, scroll down to `Environment variables`. 
 
 And change the value of `UI_ACCESS_KEY` to some random password. You will need this to access the PII Guardrail Proxy UI later.
