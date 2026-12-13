@@ -4,6 +4,11 @@ A PII/PHI stripping proxy for OpenAI-compatible LLM endpoints. It has a client-f
 a separate upstream bearer token, reversible request-scoped PII tokenization,
 metadata-only audit logs, and SSE support for chat completions.
 
+## Video Tutorial
+
+[![Build Your Own AI Assistant with RunPod & vLLM](assets/IMMsjdNCo6VAw.png)](https://youtu.be/XOpLCi5MgLc)
+[https://youtu.be/NtcheEus-Fc](https://youtu.be/XOpLCi5MgLc)
+
 ## Getting Started
 
 ### 1. Create a serverless/public endpoint
