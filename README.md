@@ -6,7 +6,7 @@ metadata-only audit logs, and SSE support for chat completions.
 
 ## Video Tutorial
 
-[![Build Your Own AI Assistant with RunPod & vLLM](assets/IMdBHbs5q-ep0.png)](https://youtu.be/XOpLCi5MgLc)
+[![Build Your Own AI Assistant with RunPod & vLLM](assets/IMCG0diHl4Cqo.png)](https://youtu.be/XOpLCi5MgLc)
 [https://youtu.be/NtcheEus-Fc](https://youtu.be/XOpLCi5MgLc)
 
 ## Getting Started
